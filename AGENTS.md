@@ -386,7 +386,7 @@ public interactive commands.
 - `scripts/check.sh` runs lint, tests, and guard in the expected order.
 - The guard implementations live under `scripts/guards/`.
 - Repo-local test runs should refresh the editable package with `uv sync --dev --reinstall-package browser-control-and-automation-cli` before `pytest`; otherwise daemon compatibility checks can drift after local commits because `setuptools-scm` version metadata lags behind the current checkout.
-- Installed-wheel smoke validation uses `uv run python scripts/smoke_installed_wheel.py dist/<wheel>.whl`; it checks launch permissions first, installs into a temporary venv outside the repo, prepares that environment's matching headless shell on macOS plus ffmpeg in an isolated cache, discovers the packaged Node client, cold-starts a temporary daemon, captures an isolated screenshot, and validates step failure handling.
+- Installed-wheel smoke validation uses `uv run python scripts/smoke_installed_wheel.py dist/<wheel>.whl`. It checks launch permissions, installs into a temporary venv, and prepares the matching test browser. It exercises the packaged Node client and runs examples from the three installed `SKILL.md` files with Bash and jq. The daemon, profile, and publication service are isolated from the user's runtime. Playwright uses an isolated cache by default and honors an explicitly supplied `PLAYWRIGHT_BROWSERS_PATH`.
 - Release builds should use `uv build --no-sources --clear` so stale `dist/` artifacts are not accidentally published alongside the current package.
 - After each code change, run lint and guard as part of the full validation flow.
 - After each code change, run lint, tests, and guard.

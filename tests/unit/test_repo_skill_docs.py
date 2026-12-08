@@ -44,7 +44,7 @@ def test_browser_cli_explore_skill_supports_one_off_results_and_reusable_metadat
     assert "Use `read` for one-shot content" in skill_text
     assert "Prefer compact `eval` for decisions" in skill_text
     assert "browser-cli eval --file extract.js --output items.json" in skill_text
-    assert "Task assets and publishing are unnecessary" in skill_text
+    assert "verify the requested conclusion or files" in skill_text
     assert "environment" in skill_text
     assert "success_path" in skill_text
     assert "recovery_hints" in skill_text

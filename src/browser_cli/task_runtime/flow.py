@@ -28,6 +28,8 @@ class Flow:
         return self.context.artifacts_dir
 
     def open(self, url: str) -> dict[str, Any]:
+        # A failed or disconnected open can still change the active page.
+        self._last_snapshot = None
         return self.client.open(url)
 
     def read(
