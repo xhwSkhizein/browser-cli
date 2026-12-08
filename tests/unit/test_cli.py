@@ -21,6 +21,19 @@ def test_top_level_help(capsys) -> None:
     assert "status" in captured.out
     assert "open" in captured.out
     assert "click" in captured.out
+    assert "navigate URL visits a URL in the selected tab" in captured.out
+
+
+def test_command_discovery_suggests_the_owned_tab_commands(capsys) -> None:
+    for args, expected in [
+        (["goto", "https://example.test"], "navigate"),
+        (["run-info"], "run-status"),
+        (["snapshot", "--page-id", "page-1"], "switch-tab"),
+    ]:
+        assert main(args) != 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["execution_state"] == "not_started"
+        assert expected in result["error_message"]
 
 
 def test_read_help(capsys) -> None:

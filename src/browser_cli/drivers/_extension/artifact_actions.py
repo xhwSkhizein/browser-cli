@@ -20,7 +20,7 @@ class ExtensionDriverArtifactActionsMixin:
         viewport_height: int | None = None,
         device_scale_factor: float | None = None,
     ) -> dict[str, Any]:
-        CaptureOptions.from_dict(
+        options = CaptureOptions.from_dict(
             {
                 "full_page": full_page,
                 "clip": clip,
@@ -51,12 +51,29 @@ class ExtensionDriverArtifactActionsMixin:
         capture = payload.get("capture")
         if (
             not isinstance(capture, dict)
-            or capture.get("page_dimensions_unchanged") is not True
-            or capture.get("before") != capture.get("after")
+            or not isinstance(capture.get("before"), dict)
+            or not capture["before"]
+            or not isinstance(capture.get("after"), dict)
+            or capture["before"].keys() != capture["after"].keys()
+            or capture.get("page_dimensions_unchanged")
+            is not (capture["before"] == capture["after"])
         ):
             raise OperationFailedError(
                 "Extension did not confirm that page geometry was restored; screenshot was not saved."
             )
+        conflicts = options.geometry_conflicts(capture["before"], capture["after"])
+        if conflicts:
+            error = OperationFailedError(
+                "Page geometry changed during capture. Screenshot was not saved."
+            )
+            error.payload = {
+                "geometry": {
+                    "before": capture["before"],
+                    "after": capture["after"],
+                    "changed_fields": conflicts,
+                }
+            }
+            raise error
         artifacts = [
             item
             for item in payload.get("_artifacts", [])

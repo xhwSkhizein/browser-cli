@@ -13,6 +13,8 @@ class DaemonRequest:
     agent_id: str
     request_id: str
     runtime_version: str | None = None
+    agent_id_source: str | None = None
+    track: bool = False
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> DaemonRequest:
@@ -22,6 +24,7 @@ class DaemonRequest:
             agent_id=str(payload.get("agent_id") or "").strip(),
             request_id=str(payload.get("request_id") or "").strip(),
             runtime_version=payload.get("runtime_version"),
+            track=payload.get("track") is True,
         )
 
 

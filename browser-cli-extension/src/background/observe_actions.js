@@ -12,6 +12,8 @@ import {
 } from '../page_runtime.js';
 import {
   getNetworkRecords,
+  getNetworkRequest,
+  observationTimeout,
   startNetworkCapture,
   stopNetworkCapture,
   waitForNetworkIdle,
@@ -82,6 +84,7 @@ function networkFilterFromPayload(payload) {
     resource_type: payload.resource_type || null,
     mime_contains: payload.mime_contains || null,
     include_static: !!payload.include_static,
+    request_json_eq: payload.request_json_eq,
   };
 }
 
@@ -118,7 +121,9 @@ export function createObserveHandlers(context) {
   return {
     async wait(payload) {
       await context.getManagedTab(payload.tab_id);
-      return await context.executeExpression(payload.tab_id, waitJs(payload));
+      const result = await context.executeExpression(payload.tab_id, waitJs(payload));
+      if (result?.timed_out) throw observationTimeout(Number(payload.seconds || 30));
+      return result;
     },
     async 'wait-network'(payload) {
       await context.getManagedTab(payload.tab_id);
@@ -153,6 +158,7 @@ export function createObserveHandlers(context) {
       const materialized = await materializeNetworkRecords(context, payload.tab_id, meta.requestId, records);
       return {
         records: materialized.records,
+        record_state: 'finished',
         artifacts: materialized.artifacts,
       };
     },
@@ -161,7 +167,7 @@ export function createObserveHandlers(context) {
       const record = await waitForNetworkRecord(
         payload.tab_id,
         networkFilterFromPayload(payload),
-        { timeoutMs: Math.max(0, Number(payload.timeout_seconds || 30) * 1000) },
+        { timeoutMs: Math.max(0, Number(payload.timeout_seconds || 30) * 1000), after: payload.after },
       );
       const materialized = await materializeNetworkRecords(context, payload.tab_id, meta.requestId, [record]);
       return {
@@ -172,6 +178,10 @@ export function createObserveHandlers(context) {
     async 'network-stop'(payload) {
       await context.getManagedTab(payload.tab_id);
       return await stopNetworkCapture(payload.tab_id);
+    },
+    async 'network-template-source'(payload) {
+      await context.getManagedTab(payload.tab_id);
+      return getNetworkRequest(payload.tab_id, payload.request_id);
     },
     async 'cookies-get'(payload) {
       const tab = await context.getManagedTab(payload.tab_id);

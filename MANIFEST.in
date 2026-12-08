@@ -5,6 +5,7 @@ include browser-cli-extension/PLAYWRIGHT-LICENSE.txt
 include browser-cli-extension/PLAYWRIGHT-NOTICE.txt
 recursive-include third_party/playwright *
 recursive-include tests *.py
+include tests/integration/extension_cdp_fill.mjs
 include docs/automation-api-zh.md
 include scripts/smoke_installed_wheel.py
 include scripts/browser_test_support.py

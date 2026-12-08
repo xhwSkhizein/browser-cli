@@ -22,7 +22,7 @@ from websockets.protocol import State
 from websockets.server import ServerConnection
 
 from browser_cli.constants import get_app_paths
-from browser_cli.errors import ExtensionPortInUseError, OperationFailedError
+from browser_cli.errors import ActionTimeoutError, ExtensionPortInUseError, OperationFailedError
 
 from .protocol import (
     MAX_RESPONSE_CHUNK_INDEX,
@@ -143,18 +143,50 @@ class ExtensionSession:
         future: asyncio.Future[ExtensionResponse] = asyncio.get_running_loop().create_future()
         event = asyncio.Event()
         event.set()
+        reply_limit = 30.0
+        if action == "wait":
+            default = 30.0 if request.payload.get("text") else 1.0
+            reply_limit = max(reply_limit, float(request.payload.get("seconds") or default) + 5.0)
+        elif action in {
+            "wait-network",
+            "network-wait",
+            "verify-text",
+            "verify-visible",
+            "navigate",
+            "reload",
+        }:
+            reply_limit = max(
+                reply_limit, float(request.payload.get("timeout_seconds") or 30.0) + 5.0
+            )
         try:
             async with self._lock:
                 self._pending[request.id] = future
                 self._artifact_events[request.id] = event
                 await self.websocket.send(json.dumps(request.to_message()))
-            response = await asyncio.wait_for(future, timeout=30.0)
-            await asyncio.wait_for(event.wait(), timeout=30.0)
+            try:
+                response = await asyncio.wait_for(future, timeout=reply_limit)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise ActionTimeoutError("extension_reply", reply_limit) from exc
             if not response.ok:
-                raise OperationFailedError(
+                error = OperationFailedError(
                     response.error_message or f"Extension request failed: {action}",
                     error_code=response.error_code or "EXTENSION_REQUEST_FAILED",
                 )
+                for key in (
+                    "failure_kind",
+                    "timeout",
+                    "network_wait",
+                    "execution_state",
+                    "geometry",
+                    "navigation",
+                ):
+                    if key in response.data:
+                        error.payload[key] = response.data[key]
+                raise error
+            try:
+                await asyncio.wait_for(event.wait(), timeout=30.0)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise ActionTimeoutError("extension_artifact_transfer", 30.0) from exc
             data = dict(response.data)
             artifacts = self._completed_artifacts.pop(request.id, [])
             if artifacts:

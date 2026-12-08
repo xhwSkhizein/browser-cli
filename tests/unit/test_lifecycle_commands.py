@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -92,7 +93,8 @@ def test_collect_status_report_when_stale_runtime(tmp_path: Path) -> None:
     assert report.daemon_state == "stale"
 
 
-def test_status_json_returns_stable_agent_schema(tmp_path: Path) -> None:
+def test_status_json_returns_stable_agent_schema(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("X_AGENT_ID", raising=False)
     run_info = {
         "pid": 4083,
         "package_version": __version__,
@@ -104,10 +106,21 @@ def test_status_json_returns_stable_agent_schema(tmp_path: Path) -> None:
         "profile_source": "extension",
         "profile_dir": None,
         "profile_directory": None,
+        "runtime_version": DAEMON_RUNTIME_VERSION,
+        "package_version": __version__,
         "extension": {
             "connected": True,
             "capability_complete": True,
             "missing_capabilities": [],
+            "details": {
+                "connected": True,
+                "extension_version": "0.1.2",
+                "protocol_version": "1",
+                "expected_protocol_version": "1",
+                "protocol_compatible": True,
+                "capabilities": ["open"],
+                "missing_optional_capabilities": ["navigation-diagnostics"],
+            },
         },
         "pending_rebind": None,
         "workspace_window_state": {
@@ -162,6 +175,38 @@ def test_status_json_returns_stable_agent_schema(tmp_path: Path) -> None:
                 },
             },
             "browser": {"started": True, "workspace_binding": "stale"},
+            "agent_scope": {
+                "agent_id": "public",
+                "source": "default",
+                "visible_tab_count": None,
+                "active_page_id": None,
+                "empty_reason": "unknown",
+                "workspace_tracking_reset": None,
+                "next_action": None,
+            },
+            "versions": {
+                "cli": {
+                    "package_version": __version__,
+                    "runtime_version": DAEMON_RUNTIME_VERSION,
+                    "entrypoint": str(Path(sys.argv[0]).absolute()),
+                    "interpreter": sys.executable,
+                },
+                "daemon": {
+                    "package_version": __version__,
+                    "runtime_version": DAEMON_RUNTIME_VERSION,
+                    "source": "live",
+                    "compatibility": "compatible",
+                },
+                "extension": {
+                    "package_version": "0.1.2",
+                    "protocol_version": "1",
+                    "expected_protocol_version": "1",
+                    "protocol_compatible": True,
+                    "capabilities": ["open"],
+                    "missing_required_capabilities": [],
+                    "missing_optional_capabilities": ["navigation-diagnostics"],
+                },
+            },
             "recovery": {
                 "recommended_action": "rebuild-workspace-binding",
                 "available_actions": [
@@ -173,6 +218,28 @@ def test_status_json_returns_stable_agent_schema(tmp_path: Path) -> None:
         },
         "meta": {"action": "status"},
     }
+
+
+def test_status_reports_recorded_old_daemon_without_restarting_it(tmp_path):
+    with (
+        patch("browser_cli.commands.status.get_app_paths", return_value=_fake_paths(tmp_path)),
+        patch("browser_cli.commands.status.probe_socket", return_value=True),
+        patch(
+            "browser_cli.commands.status.read_run_info",
+            return_value={"pid": 99, "runtime_version": "old", "package_version": "0.0.1"},
+        ),
+        patch("browser_cli.commands.status.send_command") as send,
+    ):
+        data = json.loads(run_status_command(Namespace(json=True)))["data"]
+    assert data["daemon"]["state"] == "incompatible"
+    assert data["versions"]["daemon"] == {
+        "package_version": "0.0.1",
+        "runtime_version": "old",
+        "source": "run_info",
+        "compatibility": "incompatible",
+    }
+    assert data["versions"]["extension"]["package_version"] is None
+    send.assert_not_called()
 
 
 def test_collect_status_report_when_managed_backend_is_degraded(tmp_path: Path) -> None:

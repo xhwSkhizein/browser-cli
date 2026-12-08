@@ -18,6 +18,10 @@ def next_hint_for_error(exc: BrowserCliError) -> str | None:
         return "connect or reload the Browser CLI extension"
     if exc.error_code == error_codes.EXTENSION_RUNTIME_UNHEALTHY:
         return "reload the Browser CLI extension, then run browser-cli doctor --json"
+    if exc.error_code == "NAVIGATION_FAILED":
+        return "check meta.navigation for the browser error and landed URL before deciding whether to retry"
+    if exc.error_code == error_codes.DAEMON_INCOMPATIBLE:
+        return "check browser-cli status --json, then reload using the intended CLI installation"
     if exc.error_code == error_codes.EXTENSION_CAPABILITY_INCOMPLETE:
         return "reload the Browser CLI extension and run browser-cli recover --json"
     if exc.error_code == error_codes.EXTENSION_PORT_IN_USE:
@@ -29,6 +33,12 @@ def next_hint_for_error(exc: BrowserCliError) -> str | None:
             "set BROWSER_CLI_HEADLESS=1 in container environments and re-run "
             "browser-cli doctor --json"
         )
+    if exc.error_code == error_codes.AGENT_ACTIVE_TAB_BUSY:
+        blocker = exc.payload.get("blocked_by") or {}
+        request_id = blocker.get("request_id")
+        if request_id:
+            return f"run browser-cli request-status {request_id} --json, then run dependent commands in order"
+        return "wait for the current request and run dependent commands in order"
     if exc.error_code in {
         error_codes.DAEMON_NOT_AVAILABLE,
         error_codes.AUTOMATION_SERVICE_NOT_AVAILABLE,

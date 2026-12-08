@@ -29,7 +29,7 @@ from browser_cli.errors import (
 from browser_cli.extension import ExtensionHub
 from browser_cli.profiles.discovery import ChromeEnvironment
 from browser_cli.refs import SemanticRefResolver, SemanticSnapshotGenerator, SnapshotRegistry
-from browser_cli.refs.view import SnapshotViewOptions, project_snapshot
+from browser_cli.refs.view import SnapshotBudgetError, SnapshotViewOptions, project_snapshot
 from browser_cli.tabs import TabRegistry
 from browser_cli.tabs.registry import TabRecord
 
@@ -126,12 +126,10 @@ class BrowserService:
     async def begin_command(self, action: str) -> None:
         """Begin one command with task-local diagnostics, without rebinding during cleanup."""
         self._runtime_meta.set({})
-        cleanup = action in {"close", "close-tab"}
+        cleanup = action in {"close", "close-tab", "dialog", "network-template-export"}
         if cleanup:
             if self._driver is None:
-                raise OperationFailedError(
-                    "No running browser backend can confirm owned-page closure."
-                )
+                raise OperationFailedError("No running browser backend can control the owned page.")
             preflight = None
         else:
             await self.ensure_started()
@@ -140,7 +138,7 @@ class BrowserService:
         self._stability.active_command = action
         if not cleanup and self._driver_name == "extension":
             session = self._extension_hub.session
-            if session is None or not session.hello.has_required_capabilities():
+            if session is None or not session.hello.is_usable():
                 self._stability.extension_disconnects += 1
                 logger.warning(
                     "Extension unavailable at command start; rebinding to playwright for action=%s",
@@ -183,7 +181,7 @@ class BrowserService:
             if self._driver_name != "extension" or self._command_depth != 0:
                 return None
             session = self._extension_hub.session
-            if session is None or not session.hello.has_required_capabilities():
+            if session is None or not session.hello.is_usable():
                 return None
             tabs = await self._tab_runtime_status()
             if int(tabs.get("busy_count") or 0) > 0:
@@ -241,7 +239,7 @@ class BrowserService:
             )
         except asyncio.CancelledError:
             raise
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             logger.info(
                 "Extension did not connect within %.1fs; falling back to playwright",
                 self.INITIAL_EXTENSION_WAIT_SECONDS,
@@ -251,9 +249,7 @@ class BrowserService:
                 "Extension startup wait failed; falling back to playwright",
                 exc_info=True,
             )
-        target = (
-            "extension" if session and session.hello.has_required_capabilities() else "playwright"
-        )
+        target = "extension" if session and session.hello.is_usable() else "playwright"
         logger.info("Selecting startup driver=%s", target)
         await self._activate_driver(target, reason="startup")
 
@@ -303,7 +299,14 @@ class BrowserService:
         playwright_details = dict(playwright_health.details)
         workspace_window_state = dict(extension_details.get("workspace_window_state") or {})
         runtime_health: dict[str, Any] = {"status": "unavailable"}
-        if self._driver_name == "extension" or bool(extension_details.get("connected")):
+        if extension_details.get("protocol_compatible") is False:
+            runtime_health = {
+                "status": "fail",
+                "error_code": "EXTENSION_PROTOCOL_INCOMPATIBLE",
+                "message": "Chrome extension protocol differs from the daemon protocol.",
+            }
+            workspace_window_state = {"binding_state": "unknown"}
+        elif self._driver_name == "extension" or bool(extension_details.get("connected")):
             try:
                 workspace_window_state = await asyncio.wait_for(
                     self._extension.workspace_status(), timeout=2.0
@@ -577,45 +580,62 @@ class BrowserService:
             full_page=full_page,
             captured_at=snapshot_input.captured_at,
         )
+        metadata = {
+            "page_id": page_id,
+            "snapshot_id": semantic_snapshot.metadata.snapshot_id,
+            "captured_url": semantic_snapshot.metadata.captured_url,
+            "captured_at": semantic_snapshot.metadata.captured_at,
+        }
         projected = None
         if view is not None:
             try:
-                projected = project_snapshot(semantic_snapshot, view, interactive=interactive)
+                projected = project_snapshot(
+                    semantic_snapshot, view, interactive=interactive, metadata=metadata
+                )
+            except SnapshotBudgetError as exc:
+                error = InvalidInputError(str(exc), error_code="SNAPSHOT_BUDGET_TOO_SMALL")
+                error.payload["execution_state"] = "completed"
+                raise error from exc
             except KeyError as exc:
                 if self._snapshot_registry.get_ref(page_id, str(exc.args[0])) is not None:
                     raise StaleSnapshotError(
                         "Snapshot scope disappeared. Capture a new snapshot."
                     ) from exc
                 raise RefNotFoundError("Snapshot scope is not present on this page.") from exc
-        state = self._snapshot_registry.store(semantic_snapshot)
+        self._snapshot_registry.store(semantic_snapshot)
+        if projected is not None:
+            return projected
         return {
-            "page_id": page_id,
+            **metadata,
             "tree": semantic_snapshot.tree,
-            "snapshot_id": semantic_snapshot.metadata.snapshot_id,
-            "captured_url": state.captured_url,
-            "captured_at": state.captured_at,
-            **(
-                projected
-                if projected is not None
-                else {
-                    "refs_summary": [
-                        {
-                            "ref": ref,
-                            **data.to_summary(),
-                        }
-                        for ref, data in semantic_snapshot.refs.items()
-                    ]
+            "refs_summary": [
+                {
+                    "ref": ref,
+                    **data.to_summary(),
                 }
-            ),
+                for ref, data in semantic_snapshot.refs.items()
+            ],
         }
+
+    def snapshot_ref_ids(self, page_id: str) -> set[str]:
+        state = self._snapshot_registry.get(page_id)
+        return set(state.refs) if state is not None else set()
 
     async def navigate(
         self, page_id: str, url: str, *, wait_until: str = "load", timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
-        self._snapshot_registry.clear_page(page_id)
-        return await self._active_driver().navigate(
-            page_id, url, wait_until=wait_until, timeout_seconds=timeout_seconds
-        )
+        invalidate = True
+        try:
+            return await self._active_driver().navigate(
+                page_id, url, wait_until=wait_until, timeout_seconds=timeout_seconds
+            )
+        except BrowserCliError as exc:
+            invalidate = exc.payload.get("execution_state") != "not_started"
+            raise
+        finally:
+            if invalidate:
+                self._snapshot_registry.clear_page(page_id)
+                await self._tabs.invalidate_snapshot(page_id)
 
     async def reload(
         self, page_id: str, *, wait_until: str = "load", timeout_seconds: float = 30.0
@@ -774,6 +794,8 @@ class BrowserService:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
+        after: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         return await self._active_driver().wait_for_network_record(
@@ -785,6 +807,8 @@ class BrowserService:
             resource_type=resource_type,
             mime_contains=mime_contains,
             include_static=include_static,
+            **({"request_json_eq": request_json_eq} if request_json_eq else {}),
+            **({"after": after} if after is not None else {}),
             timeout_seconds=timeout_seconds,
         )
 
@@ -799,6 +823,7 @@ class BrowserService:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
         clear: bool = True,
     ) -> dict[str, Any]:
         return await self._active_driver().get_network_records(
@@ -810,11 +835,15 @@ class BrowserService:
             resource_type=resource_type,
             mime_contains=mime_contains,
             include_static=include_static,
+            **({"request_json_eq": request_json_eq} if request_json_eq else {}),
             clear=clear,
         )
 
     async def stop_network_capture(self, page_id: str) -> dict[str, Any]:
         return await self._active_driver().stop_network_capture(page_id)
+
+    async def get_network_request(self, page_id: str, request_id: str) -> dict[str, Any]:
+        return await self._active_driver().get_network_request(page_id, request_id)
 
     async def get_cookies(
         self,
@@ -991,9 +1020,10 @@ class BrowserService:
         *,
         accept: bool,
         prompt_text: str | None = None,
+        current: bool = False,
     ) -> dict[str, Any]:
         return await self._active_driver().handle_dialog(
-            page_id, accept=accept, prompt_text=prompt_text
+            page_id, accept=accept, prompt_text=prompt_text, current=current
         )
 
     async def remove_dialog_handler(self, page_id: str) -> dict[str, Any]:
@@ -1036,19 +1066,37 @@ class BrowserService:
     async def _require_locator(self, page_id: str, ref: str):
         state = self._snapshot_registry.get(page_id)
         if state is None:
-            raise NoSnapshotContextError()
+            error = NoSnapshotContextError()
+            error.payload = {
+                "execution_state": "not_started",
+                "reference": {"page_id": page_id, "snapshot_id": None},
+            }
+            raise error
+        details = {
+            "page_id": page_id,
+            "snapshot_id": state.snapshot_id,
+            "captured_at": state.captured_at,
+        }
         locator = self._ref_resolver.build_locator_spec(ref, state.refs)
         if locator is None:
             normalized = self._ref_resolver.parse_ref(ref)
-            if normalized is None:
-                raise InvalidInputError(f"Invalid ref: {ref}")
-            raise RefNotFoundError()
+            error = (
+                InvalidInputError(f"Invalid ref: {ref}")
+                if normalized is None
+                else RefNotFoundError()
+            )
+            error.payload = {"execution_state": "not_started", "reference": details}
+            raise error
         current = await self._active_driver().get_page_summary(page_id)
         if current["url"] != state.captured_url:
             error = StaleSnapshotError(
                 "Page URL changed since the snapshot. Capture a new snapshot before acting."
             )
-            error.payload = {"execution_state": "not_started", "failure_kind": "page_changed"}
+            error.payload = {
+                "execution_state": "not_started",
+                "failure_kind": "page_changed",
+                "reference": details,
+            }
             raise error
         return locator
 
@@ -1179,7 +1227,7 @@ class BrowserService:
                 session = self._extension_hub.session
                 target: str | None = None
                 reason: str | None = None
-                if session is not None and session.hello.has_required_capabilities():
+                if session is not None and session.hello.is_usable():
                     if self._driver_name != "extension":
                         target = "extension"
                         reason = "extension-connected"

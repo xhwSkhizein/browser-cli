@@ -14,14 +14,15 @@ from browser_cli import error_codes
 from browser_cli.errors import OperationFailedError
 
 
-def write_json_artifact(path: str | Path, value: Any) -> dict[str, Any]:
+def write_json_artifact(path: str | Path, value: Any, *, compact: bool = False) -> dict[str, Any]:
     """Atomically replace a JSON file and describe exactly the bytes saved."""
     temporary: Path | None = None
     try:
         # Serialize before touching the destination; invalid values never replace it.
-        content = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
-            "utf-8"
-        )
+        formatting = {"separators": (",", ":")} if compact else {"indent": 2}
+        content = (
+            json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting) + "\n"
+        ).encode("utf-8")
         destination = Path(path).expanduser().resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(

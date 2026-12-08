@@ -259,6 +259,8 @@ class PlaywrightDriver(BrowserDriver):
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
+        after: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         return await self._service.wait_for_network_record(
@@ -270,6 +272,8 @@ class PlaywrightDriver(BrowserDriver):
             resource_type=resource_type,
             mime_contains=mime_contains,
             include_static=include_static,
+            **({"request_json_eq": request_json_eq} if request_json_eq else {}),
+            **({"after": after} if after is not None else {}),
             timeout_seconds=timeout_seconds,
         )
 
@@ -284,6 +288,7 @@ class PlaywrightDriver(BrowserDriver):
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
         clear: bool = True,
     ) -> dict[str, Any]:
         return await self._service.get_network_records(
@@ -295,11 +300,15 @@ class PlaywrightDriver(BrowserDriver):
             resource_type=resource_type,
             mime_contains=mime_contains,
             include_static=include_static,
+            **({"request_json_eq": request_json_eq} if request_json_eq else {}),
             clear=clear,
         )
 
     async def stop_network_capture(self, page_id: str) -> dict[str, Any]:
         return await self._service.stop_network_capture(page_id)
+
+    async def get_network_request(self, page_id: str, request_id: str) -> dict[str, Any]:
+        return await self._service.get_network_request(page_id, request_id)
 
     async def get_cookies(
         self,
@@ -485,8 +494,11 @@ class PlaywrightDriver(BrowserDriver):
         *,
         accept: bool,
         prompt_text: str | None = None,
+        current: bool = False,
     ) -> dict[str, Any]:
-        return await self._service.handle_dialog(page_id, accept=accept, prompt_text=prompt_text)
+        return await self._service.handle_dialog(
+            page_id, accept=accept, prompt_text=prompt_text, current=current
+        )
 
     async def remove_dialog_handler(self, page_id: str) -> dict[str, Any]:
         return await self._service.remove_dialog_handler(page_id)

@@ -38,8 +38,16 @@ def test_daemon_residency_loop_keeps_runtime_status_consistent(
             assert close_payload["data"]["closed"] is True
 
             if round_index == 1:
-                reload_text = _run_cli_text(["reload"], capsys)
-                assert "Reload: complete" in reload_text
+                before = _run_cli_json(["status", "--json"], capsys)["data"]
+                receipt = _run_cli_json(["reload", "--json"], capsys)["data"]
+                assert receipt["daemon_restarted"] is True
+                assert receipt["status"]["daemon"]["pid"] != before["daemon"]["pid"]
+                assert [stage["stage"] for stage in receipt["stages"]] == [
+                    "stop",
+                    "start",
+                    "status",
+                ]
+                assert receipt["status"]["browser"]["started"] is False
 
         final_status = _run_cli_text(["status"], capsys)
         assert "Status: broken" not in final_status

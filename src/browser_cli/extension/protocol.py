@@ -75,7 +75,15 @@ REQUIRED_EXTENSION_CAPABILITIES = frozenset(
         "verify-value",
     }
 )
-OPTIONAL_EXTENSION_CAPABILITIES = frozenset({"screenshot-controls"})
+OPTIONAL_EXTENSION_CAPABILITIES = frozenset(
+    {
+        "screenshot-controls",
+        "manual-dialogs",
+        "network-correlation",
+        "navigation-diagnostics",
+        "network-template-source",
+    }
+)
 ALL_EXTENSION_CAPABILITIES = REQUIRED_EXTENSION_CAPABILITIES | OPTIONAL_EXTENSION_CAPABILITIES
 CORE_EXTENSION_CAPABILITIES = REQUIRED_EXTENSION_CAPABILITIES
 PROTOCOL_VERSION = "1"
@@ -119,6 +127,9 @@ class ExtensionHello:
 
     def has_core_capabilities(self) -> bool:
         return self.has_required_capabilities()
+
+    def is_usable(self) -> bool:
+        return self.is_compatible() and self.has_required_capabilities()
 
 
 @dataclass(slots=True, frozen=True)

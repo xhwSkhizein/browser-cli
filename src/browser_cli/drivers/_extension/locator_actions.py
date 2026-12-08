@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from browser_cli.errors import OperationFailedError, StaleSnapshotError
 from browser_cli.refs.models import LocatorSpec
 
 
@@ -30,7 +31,23 @@ class ExtensionDriverLocatorActionsMixin:
         *,
         submit: bool = False,
     ) -> dict[str, Any]:
-        await self._locator_command(page_id, "fill", locator, {"text": text, "submit": submit})
+        payload = await self._locator_command(
+            page_id, "fill", locator, {"text": text, "submit": submit}
+        )
+        reason = payload.get("error")
+        if reason == "missing":
+            error = StaleSnapshotError("The editor is no longer visible. Capture a new snapshot.")
+            error.payload = {"execution_state": "not_started", "failure_kind": "locator_stale"}
+            raise error
+        if reason:
+            error = OperationFailedError(
+                "The editor lost focus during fill."
+                if reason == "focus_lost"
+                else "The target is read-only, disabled, or cannot be edited."
+            )
+            if reason != "focus_lost":
+                error.payload = {"execution_state": "not_started", "failure_kind": "not_editable"}
+            raise error
         return {"page_id": page_id, "ref": locator.ref, "filled": True, "submitted": submit}
 
     async def select_option(self, page_id: str, locator: LocatorSpec, text: str) -> dict[str, Any]:
@@ -93,8 +110,13 @@ class ExtensionDriverLocatorActionsMixin:
         locator: LocatorSpec,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return await self._page_command(
+        result = await self._page_command(
             page_id,
             action,
             {"locator": locator.to_dict(), **(payload or {})},
         )
+        if result.get("locator_missing") is True:
+            error = StaleSnapshotError("The element is no longer visible. Capture a new snapshot.")
+            error.payload = {"execution_state": "not_started", "reference": {"page_id": page_id}}
+            raise error
+        return result

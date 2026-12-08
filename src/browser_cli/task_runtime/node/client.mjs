@@ -8,11 +8,13 @@ import { dirname, join, resolve } from 'node:path';
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function snapshotViewApplied(args, data) {
-  const requested = args.compact || args.scope != null || args.roles?.length || args.max_lines != null;
+  const requested = args.compact || args.scope != null || args.roles?.length || args.max_lines != null
+    || args.tree_only || args.max_bytes != null;
   if (!requested) return true;
   const view = data?.view;
   if (!isObject(view)) return false;
   if (args.compact && view.compact !== true) return false;
+  if (args.tree_only && (view.tree_only !== true || Object.hasOwn(data, 'refs_summary'))) return false;
   if (args.scope != null) {
     if (typeof args.scope !== 'string') return false;
     const scope = args.scope.trim().replace(/^(@|ref=)/, '').toLowerCase();
@@ -25,12 +27,17 @@ function snapshotViewApplied(args, data) {
       || roles.some((role, index) => role !== view.roles[index])) return false;
   }
   if (args.interactive && (args.scope != null || args.roles?.length) && view.interactive !== true) return false;
-  if (args.max_lines != null) {
+  if (args.max_lines != null || args.max_bytes != null) {
     const { matched_lines: matched, returned_lines: returned, truncated } = view;
-    if (!Number.isSafeInteger(view.max_lines) || view.max_lines !== args.max_lines
+    const limited = Math.min(matched, args.max_lines ?? matched);
+    if ((view.max_lines ?? null) !== (args.max_lines ?? null)
       || !Number.isSafeInteger(matched) || !Number.isSafeInteger(returned)
       || typeof truncated !== 'boolean' || matched < 0
-      || returned !== Math.min(matched, args.max_lines) || truncated !== (returned < matched)) return false;
+      || returned < 0 || returned > limited || truncated !== (returned < matched)) return false;
+    if (args.max_bytes == null) return returned === limited;
+    return view.max_bytes === args.max_bytes && Array.isArray(view.truncation_reasons)
+      && view.truncation_reasons.includes('max_bytes') === (returned < limited)
+      && Buffer.byteLength(JSON.stringify(data), 'utf8') <= args.max_bytes;
   }
   return true;
 }
@@ -110,13 +117,32 @@ export class BrowserCliClient {
   }
 
   /** Send one checked action; retry startup only when no connection was established. */
-  async request(action, args = {}, { startIfNeeded = true, timeoutMs = this.timeoutMs } = {}) {
+  async request(action, args = {}, { startIfNeeded = true, timeoutMs = this.timeoutMs, track } = {}) {
     if (typeof action !== 'string' || !action.trim() || !isObject(args)) {
       throw new TypeError('request requires an action string and an args object.');
     }
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new TypeError('timeoutMs must be a positive integer.');
+    if (track !== undefined && (typeof track !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(track))) {
+      throw new TypeError('Invalid tracked request ID.');
+    }
+    const browserWait = {
+      wait: args.seconds ?? (args.text ? 30 : 1),
+      'wait-network': args.timeout ?? 30,
+      'network-wait': args.timeout_seconds ?? 30,
+      'verify-text': args.timeout ?? 5,
+      'verify-visible': args.timeout ?? 5,
+    }[action];
+    if (Number.isFinite(Number(browserWait)) && Number(browserWait) * 1000 >= timeoutMs) {
+      throw new BrowserCliError('Client timeout must be longer than the browser wait.', {
+        error_code: 'INVALID_INPUT', execution_state: 'not_started',
+        meta: { ...(track === undefined ? {} : {request_id: track}), timeout: {
+          stage: 'client_reply', timeout_seconds: timeoutMs / 1000, browser_wait_seconds: Number(browserWait),
+        } },
+      });
+    }
     await this.#resolveSocket();
-    const request = { action, args, agent_id: this.agentId, request_id: randomUUID().replaceAll('-', ''), runtime_version: DAEMON_RUNTIME_VERSION };
+    const request = { action, args, agent_id: this.agentId, request_id: track ?? randomUUID().replaceAll('-', ''), runtime_version: DAEMON_RUNTIME_VERSION };
+    if (track !== undefined) request.track = true;
     let payload;
     try {
       payload = await this.#sendChecked(request, timeoutMs);
@@ -151,12 +177,18 @@ export class BrowserCliClient {
     return this.request('runtime-status', { warmup: false }, { startIfNeeded: false, ...options });
   }
 
+  async requestStatus(requestId, options = {}) {
+    return (await this.request('request-status', { request_id: requestId }, { ...options, startIfNeeded: false })).data;
+  }
+
   async open(url) { return (await this.request('open', { url })).data; }
-  async snapshot({ interactive = false, fullPage = true, compact = false, scope, roles, maxLines } = {}) {
+  async navigate(url, { timeout = 30 } = {}) { return (await this.request('navigate', { url, timeout })).data; }
+  async snapshot({ interactive = false, fullPage = true, compact = false, scope, roles, maxLines, treeOnly = false, maxBytes } = {}) {
     return (await this.request('snapshot', {
       interactive, full_page: fullPage,
       ...(compact ? { compact } : {}), ...(scope !== undefined ? { scope } : {}),
       ...(roles !== undefined ? { roles } : {}), ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
+      ...(treeOnly ? { tree_only: true } : {}), ...(maxBytes !== undefined ? { max_bytes: maxBytes } : {}),
     })).data;
   }
   async screenshot(path, {
@@ -199,12 +231,14 @@ export class BrowserCliClient {
   async #sendChecked(request, timeoutMs) {
     // Check on every request: the daemon can be replaced at the same socket.
     // This probe is read-only and never reloads an incompatible running daemon.
-    const status = await this.#send({ ...request, action: 'runtime-status', args: { warmup: false } }, timeoutMs);
+    const { track, ...probe } = request;
+    const status = await this.#send({ ...probe, action: 'runtime-status', args: { warmup: false } }, timeoutMs, 'compatibility_probe');
     if (status.error_code === 'DAEMON_INCOMPATIBLE') throw this.#incompatible(status.meta.runtime_version);
     if (!status.ok) throw new BrowserCliError(status.error_message || 'Daemon status failed.', status);
     if (status.data.runtime_version !== DAEMON_RUNTIME_VERSION) {
       throw this.#incompatible(status.data.runtime_version);
     }
+    if (track && status.data.request_tracking !== true) throw this.#incompatible(status.data.runtime_version);
     if (request.action === 'runtime-status' && !request.args.warmup
       && Object.keys(request.args).every(key => key === 'warmup')) return status;
     const result = await this.#send(request, timeoutMs);
@@ -289,11 +323,16 @@ export class BrowserCliClient {
     });
   }
 
-  #send(request, timeoutMs) {
+  #send(request, timeoutMs, stage = 'client_reply') {
     return new Promise((resolve, reject) => {
       const socket = createConnection(this.socketPath);
       let buffer = '';
       let settled = false;
+      let sent = false;
+      const diagnostics = () => ({
+        execution_state: sent && stage === 'client_reply' ? 'unknown' : 'not_started',
+        meta: { request_id: request.request_id },
+      });
       const finish = (callback, value) => {
         if (settled) return;
         settled = true;
@@ -302,17 +341,24 @@ export class BrowserCliClient {
         callback(value);
       };
       const timer = setTimeout(() => finish(reject, new BrowserCliError(
-        'Browser CLI response timed out. The action may still be running.', { error_code: 'CLIENT_TIMEOUT' },
+        `Browser CLI ${stage} timed out after ${timeoutMs / 1000}s.`, {
+          ...diagnostics(), error_code: 'CLIENT_TIMEOUT',
+          meta: { request_id: request.request_id, failure_kind: 'timeout', timeout: { stage, timeout_seconds: timeoutMs / 1000 } },
+        },
       )), timeoutMs);
       socket.setEncoding('utf8');
       socket.on('connect', () => {
-        try { socket.write(`${JSON.stringify(request)}\n`); }
+        try {
+          const message = `${JSON.stringify(request)}\n`;
+          sent = true;
+          socket.write(message);
+        }
         catch (error) { finish(reject, error); }
       });
       socket.on('data', (chunk) => {
         buffer += chunk;
         if (Buffer.byteLength(buffer) > this.maxResponseBytes) {
-          finish(reject, new BrowserCliError('Daemon response exceeded maxResponseBytes.'));
+          finish(reject, new BrowserCliError('Daemon response exceeded maxResponseBytes.', diagnostics()));
           return;
         }
         const newline = buffer.indexOf('\n');
@@ -324,12 +370,14 @@ export class BrowserCliClient {
           }
           finish(resolve, payload);
         } catch (error) {
-          finish(reject, new BrowserCliError(`Invalid daemon response: ${error.message}`, { error_code: 'INVALID_RESPONSE' }));
+          finish(reject, new BrowserCliError(`Invalid daemon response: ${error.message}`, { ...diagnostics(), error_code: 'INVALID_RESPONSE' }));
         }
       });
-      socket.on('error', (error) => finish(reject, error));
+      socket.on('error', (error) => finish(reject, sent
+        ? new BrowserCliError('Daemon connection interrupted. The action may have run.', { ...diagnostics(), error_code: 'DAEMON_DISCONNECTED' })
+        : error));
       socket.on('close', () => {
-        if (!settled) finish(reject, new BrowserCliError('Daemon disconnected before responding. The action may have run.'));
+        if (!settled) finish(reject, new BrowserCliError('Daemon disconnected before responding. The action may have run.', { ...diagnostics(), error_code: 'DAEMON_DISCONNECTED' }));
       });
     });
   }

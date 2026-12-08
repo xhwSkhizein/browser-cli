@@ -23,6 +23,9 @@ REQUIRED_TOP_LEVEL_COMMANDS = {
     "recover": "CONTRACT020",
     "reload": "CONTRACT011",
     "status": "CONTRACT010",
+    "request-status": "CONTRACT039",
+    "navigate": "CONTRACT040",
+    "network-template": "CONTRACT041",
     "task": "CONTRACT003",
     "automation": "CONTRACT016",
 }
@@ -369,6 +372,10 @@ def _check_lifecycle_reload_contract(parser: argparse.ArgumentParser) -> list[Fi
                 "CONTRACT013",
                 "Top-level 'reload' must remain a lifecycle command, not a daemon action-catalog command.",
             )
+        )
+    if not any("--json" in action.option_strings for action in parser._actions):
+        findings.append(
+            Finding("error", "CONTRACT042", "Lifecycle reload requires a --json receipt.")
         )
     return findings
 

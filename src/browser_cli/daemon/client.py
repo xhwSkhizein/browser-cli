@@ -15,9 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from browser_cli import __version__
-from browser_cli.agent_scope import resolve_agent_id
+from browser_cli.actions import TRACKABLE_ACTIONS
+from browser_cli.agent_scope import configured_agent_id, resolve_agent_id
 from browser_cli.constants import get_app_paths
+from browser_cli.daemon.request_registry import validate_tracking_id
 from browser_cli.errors import (
+    ActionTimeoutError,
     AmbiguousRefError,
     BrowserCliError,
     BrowserUnavailableError,
@@ -35,7 +38,7 @@ from browser_cli.errors import (
     TabNotFoundError,
     TemporaryReadError,
 )
-from browser_cli.refs.view import SnapshotViewOptions
+from browser_cli.refs.view import SnapshotViewOptions, snapshot_json_bytes
 
 from .transport import (
     DAEMON_RUNTIME_VERSION,
@@ -57,7 +60,13 @@ def send_command(
     args: dict[str, Any] | None = None,
     *,
     start_if_needed: bool = True,
+    track: str | None = None,
+    reply_timeout: float | None = None,
 ) -> dict[str, Any]:
+    if track is not None:
+        validate_tracking_id(track)
+        if action not in TRACKABLE_ACTIONS:
+            raise InvalidInputError(f"{action} does not support request tracking.")
     if action == "stop" and not probe_socket():
         return {
             "ok": True,
@@ -68,10 +77,52 @@ def send_command(
         ensure_daemon_running()
     elif not probe_socket():
         raise DaemonNotAvailableError()
-    return asyncio.run(_send_command_async(action, args or {}))
+    if track is None:
+        if reply_timeout is not None:
+            return asyncio.run(_send_command_async(action, args or {}, reply_timeout=reply_timeout))
+        return asyncio.run(_send_command_async(action, args or {}))
+    try:
+        return asyncio.run(_send_tracked_command(action, args or {}, track))
+    except KeyboardInterrupt as exc:
+        error = OperationFailedError(
+            "Interrupted while waiting for the tracked request. Query request-status.",
+            error_code="INTERRUPTED",
+        )
+        error.payload = {"execution_state": "unknown", "meta": {"request_id": track}}
+        raise error from exc
 
 
-async def _send_command_async(action: str, args: dict[str, Any]) -> dict[str, Any]:
+async def _send_tracked_command(action: str, args: dict[str, Any], track: str) -> dict[str, Any]:
+    try:
+        status = await _send_command_async("runtime-status", {"warmup": False})
+    except BrowserCliError as exc:
+        exc.payload.update({"execution_state": "not_started", "meta": {"request_id": track}})
+        raise
+    if (
+        status["data"].get("request_tracking") is not True
+        or status["data"].get("runtime_version") != DAEMON_RUNTIME_VERSION
+    ):
+        error = OperationFailedError(
+            "Daemon does not support request tracking. Upgrade Browser CLI and run browser-cli reload.",
+            error_code="DAEMON_INCOMPATIBLE",
+        )
+        error.payload = {"execution_state": "not_started", "meta": {"request_id": track}}
+        raise error
+    try:
+        return await _send_command_async(action, args, track=track)
+    except BrowserCliError as exc:
+        exc.payload.setdefault("execution_state", "unknown")
+        exc.payload.setdefault("meta", {}).setdefault("request_id", track)
+        raise
+
+
+async def _send_command_async(
+    action: str,
+    args: dict[str, Any],
+    *,
+    track: str | None = None,
+    reply_timeout: float | None = None,
+) -> dict[str, Any]:
     """Send once, validate the complete response, and preserve uncertain failures."""
     app_paths = get_app_paths()
     try:
@@ -79,23 +130,39 @@ async def _send_command_async(action: str, args: dict[str, Any]) -> dict[str, An
             str(app_paths.socket_path), limit=_STREAM_LIMIT
         )
     except OSError as exc:
-        raise DaemonNotAvailableError(str(exc)) from exc
+        error = DaemonNotAvailableError(str(exc))
+        error.payload = {"execution_state": "not_started"}
+        raise error from exc
     request_payload = {
         "action": action,
         "args": args,
-        "agent_id": resolve_agent_id(),
-        "request_id": uuid.uuid4().hex,
+        "agent_id": configured_agent_id(),
+        "request_id": track or uuid.uuid4().hex,
     }
+    if track is not None:
+        request_payload.update({"track": True, "runtime_version": DAEMON_RUNTIME_VERSION})
     try:
         writer.write((json.dumps(request_payload) + "\n").encode("utf-8"))
         await writer.drain()
         try:
-            raw = await reader.readline()
+            if reply_timeout is None:
+                raw = await reader.readline()
+            else:
+                raw = await asyncio.wait_for(reader.readline(), timeout=reply_timeout)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise ActionTimeoutError(
+                "client_reply", reply_timeout, error_code="CLIENT_TIMEOUT"
+            ) from exc
         except ValueError as exc:
             raise OperationFailedError(
                 "Daemon response exceeded the response size limit. The action may have run.",
                 error_code="RESPONSE_TOO_LARGE",
             ) from exc
+    except OSError as exc:
+        raise OperationFailedError(
+            "Daemon connection interrupted after dispatch. The action may have run.",
+            error_code="DAEMON_DISCONNECTED",
+        ) from exc
     finally:
         writer.close()
         with contextlib.suppress(Exception):
@@ -135,6 +202,8 @@ def _snapshot_view_applied(args: dict[str, Any], data: dict[str, Any]) -> bool:
         return False
     if options.compact and view.get("compact") is not True:
         return False
+    if options.tree_only and (view.get("tree_only") is not True or "refs_summary" in data):
+        return False
     if options.scope is not None and view.get("scope") != options.scope:
         return False
     if options.roles and view.get("roles") != list(options.roles):
@@ -145,23 +214,33 @@ def _snapshot_view_applied(args: dict[str, Any], data: dict[str, Any]) -> bool:
         and view.get("interactive") is not True
     ):
         return False
-    if options.max_lines is not None:
+    if options.max_lines is not None or options.max_bytes is not None:
         matched, returned, truncated = (
             view.get("matched_lines"),
             view.get("returned_lines"),
             view.get("truncated"),
         )
         if (
-            type(view.get("max_lines")) is not int
-            or view["max_lines"] != options.max_lines
+            view.get("max_lines") != options.max_lines
+            or (options.max_lines is not None and type(view["max_lines"]) is not int)
             or type(matched) is not int
             or type(returned) is not int
             or type(truncated) is not bool
             or matched < 0
-            or returned != min(matched, options.max_lines)
+            or not 0 <= returned <= min(matched, options.max_lines or matched)
             or truncated != (returned < matched)
         ):
             return False
+        if options.max_bytes is None:
+            return returned == min(matched, options.max_lines or matched)
+        reasons = view.get("truncation_reasons")
+        return (
+            view.get("max_bytes") == options.max_bytes
+            and type(view["max_bytes"]) is int
+            and isinstance(reasons, list)
+            and ("max_bytes" in reasons) == (returned < min(matched, options.max_lines or matched))
+            and snapshot_json_bytes(data) <= options.max_bytes
+        )
     return True
 
 
@@ -218,8 +297,8 @@ def ensure_daemon_running() -> None:
 
 
 def wait_for_daemon_stop(*, timeout_seconds: float = TERMINATE_GRACE_SECONDS) -> bool:
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
         if not probe_socket():
             return True
         time.sleep(0.1)

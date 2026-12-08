@@ -15,7 +15,9 @@ class CommandResult:
     exit_code: int = 0
 
 
-def render_json_payload(payload: dict[str, Any]) -> str:
+def render_json_payload(payload: dict[str, Any], *, compact: bool = False) -> str:
+    if compact:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 

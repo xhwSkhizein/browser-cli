@@ -22,18 +22,28 @@ def run_action_command(args: Namespace) -> CommandResult:
         error = InvalidInputError(str(exc))
         error.payload = {"execution_state": "not_started"}
         raise error from exc
+    tracking = {"track": args.track} if getattr(args, "track", None) is not None else {}
     response = send_command(
         args.action_name,
         request_payload,
         start_if_needed=bool(getattr(args, "action_start_if_needed", True)),
+        **tracking,
     )
     failed_batch = args.action_name == "batch" and response["data"].get("success") is not True
+    compact = args.action_name == "snapshot" and request_payload.get("max_bytes") is not None
     output = getattr(args, "output", None)
     if output:
-        source = "data.result" if args.action_name in {"eval", "eval-on"} else "data"
-        value = response["data"]["result"] if source == "data.result" else response["data"]
+        member = {"eval": "result", "eval-on": "result", "network-template-export": "template"}.get(
+            args.action_name
+        )
+        source = f"data.{member}" if member else "data"
+        value = response["data"][member] if member else response["data"]
         try:
-            artifact = write_json_artifact(output, value)
+            artifact = (
+                write_json_artifact(output, value, compact=True)
+                if compact
+                else write_json_artifact(output, value)
+            )
         except BrowserCliError as exc:
             # A local save failure must not imply that the browser action was rejected.
             exc.payload.update({"meta": response.get("meta", {}), "execution_state": "completed"})
@@ -54,6 +64,6 @@ def run_action_command(args: Namespace) -> CommandResult:
             )
         response = {**response, "data": data}
     return CommandResult(
-        render_json_payload(response),
+        render_json_payload(response, compact=True) if compact else render_json_payload(response),
         exit_codes.TEMPORARY_FAILURE if failed_batch else exit_codes.SUCCESS,
     )

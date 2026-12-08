@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from browser_cli.browser.navigation import normalize_url
+from browser_cli.errors import ExtensionCapabilityIncompleteError
 from browser_cli.refs.models import SnapshotInput
 
 from ..models import TabState
@@ -23,7 +25,7 @@ class ExtensionDriverPageActionsMixin:
             "open-tab",
             {
                 "page_id": page_id,
-                "url": url,
+                "url": normalize_url(url) if url else None,
                 "wait_until": wait_until,
                 "timeout_seconds": timeout_seconds,
                 "observe_network": observe_network,
@@ -150,11 +152,17 @@ class ExtensionDriverPageActionsMixin:
     ) -> dict[str, Any]:
         tab_id = self._require_tab_id(page_id)
         session = await self._require_session()
+        if "navigation-diagnostics" not in session.hello.capabilities:
+            error = ExtensionCapabilityIncompleteError(
+                "Reload the Browser CLI extension to use navigate."
+            )
+            error.payload["execution_state"] = "not_started"
+            raise error
         payload = await session.send_request(
             "navigate",
             {
                 "tab_id": tab_id,
-                "url": url,
+                "url": normalize_url(url),
                 "wait_until": wait_until,
                 "timeout_seconds": timeout_seconds,
             },

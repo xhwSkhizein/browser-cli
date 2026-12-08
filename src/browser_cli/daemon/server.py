@@ -121,7 +121,12 @@ class BrowserDaemonServer:
                     execution_state="not_started" if request is None else "unknown",
                 )
             try:
-                writer.write((json.dumps(response.to_dict()) + "\n").encode("utf-8"))
+                data = response.to_dict()
+                if request and request.action == "snapshot" and request.args.get("max_bytes"):
+                    wire = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    wire = json.dumps(data)
+                writer.write((wire + "\n").encode("utf-8"))
                 await writer.drain()
             except (ConnectionError, OSError):
                 # Disconnect is not remote cancellation. An owned-page close can

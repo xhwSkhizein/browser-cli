@@ -8,6 +8,7 @@ import playwright.async_api as playwright_async_api
 import pytest
 
 from browser_cli.browser.service import BrowserService
+from browser_cli.errors import OperationFailedError
 from browser_cli.profiles.discovery import ChromeEnvironment
 
 
@@ -44,6 +45,48 @@ def test_canceling_read_only_wait_consumes_late_page_close_without_replay():
         await asyncio.sleep(0)
         assert calls == ["wait"]
         assert unhandled == []
+
+    asyncio.run(scenario())
+
+
+def test_navigation_reports_refusal_after_the_chrome_error_page_commits():
+    async def scenario():
+        refused = asyncio.Event()
+        requested_url = "http://127.0.0.1:12345/"
+        error_page = "chrome-error://chromewebdata/"
+
+        class Page(_FakePage):
+            @property
+            def main_frame(self):
+                return self
+
+            async def goto(self, url, *, wait_until, timeout):
+                self.goto_calls.append(url)
+                refused.set()
+                raise RuntimeError(f"Page.goto: net::ERR_CONNECTION_REFUSED at {url}")
+
+        page = Page("https://example.com/")
+        service = BrowserService()
+        service._pages["page"] = page
+        navigation = asyncio.create_task(service.navigate("page", requested_url))
+        await refused.wait()
+        assert not navigation.done()
+        page.url = error_page
+        for listener in page.event_handlers["framenavigated"]:
+            listener(page)
+
+        with pytest.raises(OperationFailedError) as captured:
+            await asyncio.wait_for(navigation, 1)
+        assert captured.value.error_code == "NAVIGATION_FAILED"
+        assert captured.value.payload["navigation"] == {
+            "stage": "navigation",
+            "requested_url": requested_url,
+            "landed_url": error_page,
+            "reason": "net::ERR_CONNECTION_REFUSED",
+            "page_retained": True,
+        }
+        assert page.goto_calls == [requested_url]
+        assert not page.event_handlers["framenavigated"]
 
     asyncio.run(scenario())
 
