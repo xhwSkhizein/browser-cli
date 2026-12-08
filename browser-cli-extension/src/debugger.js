@@ -158,7 +158,72 @@ function trimArray(items, limit) {
   }
 }
 
-function matchesNetworkFilter(record, filter = {}) {
+function readRequestJson(value) {
+  if (typeof value !== 'string' || value.length > INLINE_TEXT_MAX_BYTES ||
+      new TextEncoder().encode(value).length > INLINE_TEXT_MAX_BYTES) throw new Error('Request JSON unavailable.');
+  return JSON.parse(value, (_key, item) => {
+    if (typeof item === 'number' && (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item)))) {
+      throw new Error('Unsupported JSON number.');
+    }
+    return item;
+  });
+}
+
+function jsonEqual(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]));
+}
+
+function matchesRequestJson(body, conditions) {
+  try {
+    const document = readRequestJson(body);
+    return conditions.every(([path, expected]) => {
+      let value = document;
+      for (const key of path) {
+        if (!value || typeof value !== 'object' || (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)) ||
+            !Object.hasOwn(value, key)) return false;
+        value = value[key];
+      }
+      return jsonEqual(value, expected);
+    });
+  } catch (_error) {
+    return false;
+  }
+}
+
+function networkFilter(session, filter, after) {
+  let afterSequence = null;
+  if (after != null) {
+    const parts = String(after).split(':');
+    afterSequence = Number(parts[1]);
+    if (parts.length !== 2 || parts[0] !== session.generation || !/^\d{1,16}$/.test(parts[1]) ||
+        !Number.isSafeInteger(afterSequence) || afterSequence > session.sequence) throw invalidNetworkCursor();
+  }
+  const conditions = (filter.request_json_eq || []).map(([pointer, encoded]) => [
+    pointer.split('/').slice(1).map(part => part.replace(/~1/g, '/').replace(/~0/g, '~')),
+    readRequestJson(encoded),
+  ]);
+  return {...filter, afterSequence, conditions};
+}
+
+function invalidNetworkCursor() {
+  const error = new Error('Network cursor is stale or belongs to a different page. Run network-start.');
+  error.code = 'INVALID_NETWORK_CURSOR';
+  error.browserDetails = {execution_state: 'not_started'};
+  return error;
+}
+
+export function observationTimeout(seconds, stage = 'browser_wait', networkWait) {
+  const error = new Error(`Timed out during ${stage.replaceAll('_', ' ')} after ${seconds} seconds.`);
+  error.browserDetails = {failure_kind: 'timeout', timeout: {stage, timeout_seconds: seconds}};
+  if (networkWait) error.browserDetails.network_wait = networkWait;
+  return error;
+}
+
+function matchesNetworkFilter(record, filter = {}, {beforeResponse = false} = {}) {
+  if (filter.afterSequence != null && record.start_sequence <= filter.afterSequence) return false;
   if (!filter.include_static && isStaticResourceType(record.resource_type)) {
     return false;
   }
@@ -178,16 +243,16 @@ function matchesNetworkFilter(record, filter = {}) {
   if (filter.method && String(record.method || '').toUpperCase() !== String(filter.method || '').toUpperCase()) {
     return false;
   }
-  if (filter.status !== undefined && filter.status !== null && Number(record.status || 0) !== Number(filter.status)) {
+  if (!beforeResponse && filter.status != null && Number(record.status || 0) !== Number(filter.status)) {
     return false;
   }
   if (filter.resource_type && String(record.resource_type || '') !== String(filter.resource_type || '')) {
     return false;
   }
-  if (filter.mime_contains && !String(record.mime_type || '').toLowerCase().includes(String(filter.mime_contains || '').toLowerCase())) {
+  if (!beforeResponse && filter.mime_contains && !String(record.mime_type || '').toLowerCase().includes(String(filter.mime_contains || '').toLowerCase())) {
     return false;
   }
-  return true;
+  return !filter.conditions?.length || matchesRequestJson(record.request_post_data, filter.conditions);
 }
 
 function createNetworkSession() {
@@ -200,9 +265,23 @@ function createNetworkSession() {
     waiters: [],
     traceBuffers: new Map(),
     pendingCount: 0,
-    lastActivityAt: Date.now(),
+    lastActivityAt: performance.now(),
     sequence: 0,
+    generation: crypto.randomUUID(),
+    droppedThrough: 0,
   };
+}
+
+export function invalidateNetworkCursors() {
+  for (const session of networkSessions.values()) {
+    session.generation = crypto.randomUUID();
+    session.waiters = session.waiters.filter(waiter => {
+      if (waiter.filter.afterSequence == null) return true;
+      clearTimeout(waiter.timeoutId);
+      waiter.reject(invalidNetworkCursor());
+      return false;
+    });
+  }
 }
 
 export function disposeNetworkSession(tabId) {
@@ -253,7 +332,7 @@ function ensureSession(tabId) {
 
 function touchNetworkActivity(session, { pendingDelta = 0 } = {}) {
   session.pendingCount = Math.max(0, Number(session.pendingCount || 0) + pendingDelta);
-  session.lastActivityAt = Date.now();
+  session.lastActivityAt = performance.now();
 }
 
 function addTraceRecord(session, record) {
@@ -264,6 +343,9 @@ function addTraceRecord(session, record) {
 }
 
 function publishNetworkRecord(session, record) {
+  if (session.recentRecords.length >= DEFAULT_NETWORK_RECENT_LIMIT) {
+    session.droppedThrough = Math.max(session.droppedThrough, session.recentRecords[0].start_sequence);
+  }
   session.recentRecords.push(record);
   trimArray(session.recentRecords, DEFAULT_NETWORK_RECENT_LIMIT);
   if (session.capturing) {
@@ -286,7 +368,8 @@ function publishNetworkRecord(session, record) {
 function buildPendingRequest(session, params) {
   session.sequence += 1;
   return {
-    publicRequestId: `tab-${session.sequence.toString().padStart(4, '0')}`,
+    sequence: session.sequence,
+    publicRequestId: `tab-${session.generation}-${session.sequence.toString().padStart(4, '0')}`,
     requestId: String(params.requestId || ''),
     url: String(params.request?.url || ''),
     method: String(params.request?.method || ''),
@@ -298,6 +381,8 @@ function buildPendingRequest(session, params) {
     status: 0,
     ok: false,
     startedAt: Date.now() / 1000,
+    responseSeen: false,
+    finishing: false,
   };
 }
 
@@ -386,6 +471,7 @@ async function buildResponseBodyPayload(tabId, pending) {
 function buildCompletedRecord(pending, { endedAt, failed = false, failureReason = null, body }) {
   return {
     request_id: pending.publicRequestId,
+    start_sequence: pending.sequence,
     url: pending.url,
     method: pending.method,
     resource_type: pending.resourceType,
@@ -410,11 +496,19 @@ async function finalizeSuccessfulRequest(tabId, requestId) {
     return;
   }
   const pending = session.pendingByRequestId.get(String(requestId || ''));
-  if (!pending) {
+  if (!pending || pending.finishing) {
     return;
   }
-  session.pendingByRequestId.delete(String(requestId || ''));
-  const body = await buildResponseBodyPayload(tabId, pending);
+  pending.finishing = true;
+  let body;
+  try {
+    body = await buildResponseBodyPayload(tabId, pending);
+  } finally {
+    if (session.pendingByRequestId.get(String(requestId || '')) === pending) {
+      session.pendingByRequestId.delete(String(requestId || ''));
+    }
+  }
+  if (networkSessions.get(tabId) !== session) return;
   publishNetworkRecord(
     session,
     buildCompletedRecord(pending, {
@@ -508,8 +602,8 @@ export async function sendCommand(tabId, method, params = {}) {
 }
 
 /** Evaluate once in the page world; site CSP must not silently erase command results. */
-export async function evaluateExpression(tabId, expression) {
-  const result = await sendCommand(tabId, 'Runtime.evaluate', {
+export async function evaluateExpression(tabId, expression, send = (method, params) => sendCommand(tabId, method, params)) {
+  const result = await send('Runtime.evaluate', {
     expression: `(async () => {
       const value = eval(${JSON.stringify(expression)});
       return typeof value === 'function' ? await value() : value;
@@ -542,7 +636,7 @@ export async function ensureNetworkSession(tabId) {
   if (session.enabled) {
     return session;
   }
-  await sendCommand(tabId, 'Network.enable');
+  await sendCommand(tabId, 'Network.enable', {maxPostDataSize: INLINE_TEXT_MAX_BYTES});
   session.enabled = true;
   session.lastActivityAt = Date.now();
   return session;
@@ -552,15 +646,16 @@ export async function startNetworkCapture(tabId) {
   const session = await ensureNetworkSession(tabId);
   session.capturing = true;
   session.capturedRecords = [];
-  return { capturing: true };
+  return { capturing: true, cursor: `${session.generation}:${session.sequence}` };
 }
 
 export async function getNetworkRecords(tabId, filter = {}, { clear = true } = {}) {
   const session = await ensureNetworkSession(tabId);
+  const match = networkFilter(session, filter);
   const matched = [];
   const retained = [];
   for (const record of session.capturedRecords) {
-    if (matchesNetworkFilter(record, filter)) {
+    if (matchesNetworkFilter(record, match)) {
       matched.push(cloneJson(record));
       if (!clear) {
         retained.push(record);
@@ -575,22 +670,45 @@ export async function getNetworkRecords(tabId, filter = {}, { clear = true } = {
   return matched;
 }
 
-export async function waitForNetworkRecord(tabId, filter = {}, { timeoutMs = 30000 } = {}) {
+export function getNetworkRequest(tabId, requestId) {
+  const session = networkSessions.get(tabId);
+  const record = session?.recentRecords.find(item => item.request_id === requestId)
+    || session?.capturedRecords.find(item => item.request_id === requestId);
+  if (record) {
+    const {method, url, request_post_data} = record;
+    return {method, url, request_post_data};
+  }
+  const pending = session && [...session.pendingByRequestId.values()].some(item => item.publicRequestId === requestId);
+  const error = new Error(pending ? 'The request is still pending.' : 'No retained request matches this ID on the active tab.');
+  error.code = pending ? 'NETWORK_REQUEST_NOT_FINISHED' : 'NETWORK_REQUEST_NOT_FOUND';
+  throw error;
+}
+
+export async function waitForNetworkRecord(tabId, filter = {}, { timeoutMs = 30000, after } = {}) {
   const session = await ensureNetworkSession(tabId);
+  const match = networkFilter(session, filter, after);
   for (let index = session.recentRecords.length - 1; index >= 0; index -= 1) {
     const record = session.recentRecords[index];
-    if (matchesNetworkFilter(record, filter)) {
+    if (matchesNetworkFilter(record, match)) {
       return cloneJson(record);
     }
   }
   return await new Promise((resolve, reject) => {
     const waiter = {
-      filter,
+      filter: match,
       resolve,
       reject,
       timeoutId: setTimeout(() => {
         session.waiters = session.waiters.filter((item) => item !== waiter);
-        reject(new Error(`Timed out waiting for a matching network record after ${Math.round(timeoutMs / 100) / 10}s.`));
+        const matching = [...session.pendingByRequestId.values()].filter(pending => matchesNetworkFilter({
+          start_sequence: pending.sequence, url: pending.url, method: pending.method,
+          resource_type: pending.resourceType, request_post_data: pending.requestPostData,
+        }, match, {beforeResponse: true}));
+        reject(observationTimeout(timeoutMs / 1000, 'network_record', {
+          matching_request_pending: matching.length > 0,
+          matching_response_headers_received: matching.some(pending => pending.responseSeen),
+          records_may_have_been_evicted: match.afterSequence != null && session.droppedThrough > match.afterSequence,
+        }));
       }, timeoutMs),
     };
     session.waiters.push(waiter);
@@ -605,15 +723,15 @@ export async function stopNetworkCapture(tabId) {
 
 export async function waitForNetworkIdle(tabId, { timeoutMs = 30000, quietMs = 500 } = {}) {
   const session = await ensureNetworkSession(tabId);
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const idleFor = Date.now() - Number(session.lastActivityAt || 0);
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    const idleFor = performance.now() - session.lastActivityAt;
     if (Number(session.pendingCount || 0) === 0 && idleFor >= quietMs) {
       return { network_idle: true, quiet_ms: quietMs };
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(150, Math.max(0, deadline - performance.now()))));
   }
-  throw new Error('network idle timed out');
+  throw observationTimeout(timeoutMs / 1000);
 }
 
 export async function startTraceNetworkCapture(tabId, traceId = 'trace') {
@@ -635,6 +753,7 @@ const viewportOverrides = new Map();
 
 const geometryExpression = `(() => ({
   viewport_width: innerWidth, viewport_height: innerHeight,
+  client_width: document.documentElement.clientWidth, client_height: document.documentElement.clientHeight,
   page_width: Math.max(document.body?.scrollWidth || 0, document.documentElement.scrollWidth),
   page_height: Math.max(document.body?.scrollHeight || 0, document.documentElement.scrollHeight),
   screen_width: screen.width, screen_height: screen.height,
@@ -649,13 +768,24 @@ async function pageGeometry(tabId) {
   return result.result.value;
 }
 
-async function settledGeometry(tabId, expected) {
+function geometryConflicts(before, after, {fullPage, clip} = {}) {
+  return Object.keys(before).filter(key => {
+    if (fullPage || !['page_width', 'page_height'].includes(key)) return before[key] !== after[key];
+    if (!clip) return false;
+    const [start, length] = key === 'page_width' ? ['x', 'width'] : ['y', 'height'];
+    const end = clip[start] + clip[length];
+    const covered = value => Math.max(clip[start], Math.min(end, value));
+    return covered(before[key]) !== covered(after[key]);
+  });
+}
+
+async function settledGeometry(tabId, expected, controls) {
   let previous;
   let current;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     current = await pageGeometry(tabId);
     if ((!expected || (current.viewport_width === expected.width && current.viewport_height === expected.height)) &&
-        JSON.stringify(current) === JSON.stringify(previous)) return current;
+        previous && geometryConflicts(previous, current, controls).length === 0) return current;
     previous = current;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
@@ -744,7 +874,8 @@ export async function captureScreenshot(
     throw new Error('Supply both positive viewport dimensions.');
   }
   if (deviceScaleFactor !== undefined && (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor < 0.1 || deviceScaleFactor > 8)) throw new Error('DPR must be between 0.1 and 8.');
-  const before = await settledGeometry(tabId);
+  const controls = {fullPage, clip};
+  const before = await settledGeometry(tabId, undefined, controls);
   const zoom = await chrome.tabs.getZoom(tabId);
   const previousOverride = viewportOverrides.get(tabId);
   let captured;
@@ -756,7 +887,7 @@ export async function captureScreenshot(
     await sendCommand(tabId, 'Runtime.evaluate', {
       expression: 'document.fonts.ready.then(() => true)', awaitPromise: true,
     });
-    captured = await settledGeometry(tabId, temporaryViewport ? {width:viewportWidth, height:viewportHeight} : undefined);
+    captured = await settledGeometry(tabId, temporaryViewport ? {width:viewportWidth, height:viewportHeight} : undefined, controls);
     const rectangle = clip || (fullPage
       ? { x: 0, y: 0, width: captured.page_width, height: captured.page_height }
       : { x: captured.scroll_x, y: captured.scroll_y, width: captured.viewport_width, height: captured.viewport_height });
@@ -792,14 +923,20 @@ export async function captureScreenshot(
     if (temporaryViewport) {
       if (previousOverride) await sendCommand(tabId, 'Emulation.setDeviceMetricsOverride', previousOverride);
       else await sendCommand(tabId, 'Emulation.clearDeviceMetricsOverride');
-      await settledGeometry(tabId, {width:before.viewport_width, height:before.viewport_height});
+      await settledGeometry(tabId, {width:before.viewport_width, height:before.viewport_height}, controls);
     }
     await sendCommand(tabId, 'Runtime.evaluate', {
       expression: `window.scrollTo({left: ${before.scroll_x}, top: ${before.scroll_y}, behavior: 'instant'})`,
     });
   }
-  const after = await settledGeometry(tabId);
-  if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error(`Page geometry changed during capture; screenshot was not saved. ${JSON.stringify({before, after})}`);
+  const after = await settledGeometry(tabId, undefined, controls);
+  const conflicts = geometryConflicts(before, after, controls);
+  if (conflicts.length) {
+    const error = new Error(`Page geometry changed during capture (${conflicts.join(', ')}). Screenshot was not saved.`);
+    error.browserDetails = {geometry: {before, after, changed_fields: conflicts}};
+    throw error;
+  }
+  const changed = geometryConflicts(before, after, {fullPage: true});
   return {
     dataBase64,
     capture: {
@@ -809,7 +946,7 @@ export async function captureScreenshot(
         : { x: captured.scroll_x, y: captured.scroll_y, width: captured.viewport_width, height: captured.viewport_height }),
       viewport: { width: captured.viewport_width, height: captured.viewport_height },
       device_scale_factor: deviceScaleFactor || captured.device_scale_factor,
-      page_dimensions_unchanged: true, before, after,
+      page_dimensions_unchanged: changed.length === 0, changed_fields: changed, before, after,
     },
   };
 }
@@ -1021,13 +1158,14 @@ export function registerDebuggerListeners(onInputReset = () => {}) {
       return;
     }
     if (method === 'Network.requestWillBeSent') {
-      touchNetworkActivity(session, { pendingDelta: 1 });
+      touchNetworkActivity(session, { pendingDelta: session.pendingByRequestId.has(String(params?.requestId || '')) ? 0 : 1 });
       const pending = buildPendingRequest(session, params || {});
       session.pendingByRequestId.set(String(params?.requestId || ''), pending);
       return;
     }
     if (method === 'Network.responseReceived') {
       const pending = upsertPendingRequest(source.tabId, params || {});
+      pending.responseSeen = true;
       pending.resourceType = normalizeResourceType(params?.type || pending.resourceType);
       pending.status = Number(params?.response?.status || pending.status || 0);
       pending.ok = pending.status >= 200 && pending.status < 400;

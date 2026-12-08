@@ -46,6 +46,7 @@ function locatorPrelude() {
     function bcRoleFor(el) {
       const explicit = bcNormalizeText(el.getAttribute('role'));
       if (explicit) return explicit.toLowerCase();
+      if (el.isContentEditable && !el.parentElement?.isContentEditable) return 'textbox';
       return bcTagRole(el.tagName, el.getAttribute('type'));
     }
 
@@ -54,7 +55,7 @@ function locatorPrelude() {
       if (aria) return aria;
       const labelledBy = bcNormalizeText(el.getAttribute('aria-labelledby'));
       if (labelledBy) {
-        const parts = labelledBy.split(/\\s+/).map((id) => bcNormalizeText(document.getElementById(id)?.textContent));
+        const parts = labelledBy.split(/\\s+/).map((id) => bcNormalizeText(el.ownerDocument.getElementById(id)?.textContent));
         const joined = bcNormalizeText(parts.join(' '));
         if (joined) return joined;
       }
@@ -86,7 +87,7 @@ function locatorPrelude() {
 
     function bcIsVisible(el) {
       if (!el || !el.isConnected) return false;
-      const style = window.getComputedStyle(el);
+      const style = el.ownerDocument.defaultView.getComputedStyle(el);
       if (style.visibility === 'hidden' || style.display === 'none') return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
@@ -104,7 +105,7 @@ function locatorPrelude() {
       let doc = document;
       const path = Array.isArray(framePath) ? framePath : [];
       for (const index of path) {
-        const iframes = Array.from(doc.querySelectorAll('iframe'));
+        const iframes = Array.from(doc.querySelectorAll('iframe')).filter(bcIsVisible);
         const frame = iframes[index];
         if (!frame) return null;
         doc = bcSameOriginDoc(frame);
@@ -124,7 +125,7 @@ function locatorPrelude() {
     function bcResolveLocator(locator) {
       const doc = bcDocForFramePath(locator.frame_path);
       if (!doc) return null;
-      let candidates = bcAllElements(doc).filter((el) => bcMatchRole(el, locator.role));
+      let candidates = bcAllElements(doc).filter((el) => bcMatchRole(el, locator.role) && bcIsVisible(el));
       if (locator.name) {
         candidates = candidates.filter((el) => bcNameFor(el) === locator.name);
       } else if (locator.match_text && ['row', 'cell', 'columnheader', 'rowheader', 'gridcell', 'listitem', 'text'].includes(locator.role)) {
@@ -192,11 +193,11 @@ export function waitJs({ seconds = null, text = null, gone = false, exact = fals
   }
   const timeoutMs = Math.max(0, Number(seconds || 30) * 1000);
   return `
-    new Promise((resolve, reject) => {
+    new Promise((resolve) => {
       const wanted = ${js(text)};
       const exact = ${exact ? 'true' : 'false'};
       const expectGone = ${gone ? 'true' : 'false'};
-      const deadline = Date.now() + ${Math.floor(timeoutMs)};
+      const deadline = performance.now() + ${Math.floor(timeoutMs)};
       const read = () => {
         const body = document.body ? document.body.innerText || '' : '';
         return exact ? body.split(/\\n+/).includes(wanted) : body.includes(wanted);
@@ -207,11 +208,12 @@ export function waitJs({ seconds = null, text = null, gone = false, exact = fals
           resolve({ text: wanted, state: expectGone ? 'hidden' : 'visible' });
           return;
         }
-        if (Date.now() > deadline) {
-          reject(new Error('wait timed out'));
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          resolve({ timed_out: true });
           return;
         }
-        setTimeout(loop, 150);
+        setTimeout(loop, Math.min(150, remaining));
       };
       loop();
     })
@@ -347,6 +349,41 @@ export function verifyVisibleJs({ role, name, timeoutSeconds = 5 } = {}) {
   `;
 }
 
+export function prepareFillJs(locator, text, submit) {
+  return `
+    (() => {
+      ${locatorPrelude()}
+      const el = bcResolveLocator(${js(locator)});
+      if (!el) return { error: 'missing' };
+      if (el.readOnly || el.matches(':disabled') || el.closest('[aria-readonly="true"], [aria-disabled="true"]')) {
+        return { error: 'readonly' };
+      }
+      const view = el.ownerDocument.defaultView;
+      const prototype = el instanceof view.HTMLInputElement ? view.HTMLInputElement.prototype :
+        el instanceof view.HTMLTextAreaElement ? view.HTMLTextAreaElement.prototype : null;
+      if (!prototype && !el.isContentEditable) return { error: 'not_editable' };
+      el.focus();
+      if (!el.isConnected || el.getRootNode().activeElement !== el) return { error: 'focus_lost' };
+      if (${js(submit)}) __browserCli.fillTarget = el;
+      if (prototype) {
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, ${js(text)});
+        el.dispatchEvent(new view.Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
+        return { native_edit: false };
+      }
+      el.ownerDocument.getSelection().selectAllChildren(el);
+      return { native_edit: true };
+    })()
+  `;
+}
+
+export const releaseFillTargetJs = `(() => {
+  const el = window.__browserCli?.fillTarget;
+  if (!el) return false;
+  delete window.__browserCli.fillTarget;
+  return el.isConnected && el.getRootNode().activeElement === el;
+})()`;
+
 export function locatorActionJs(action, locator, payload = {}) {
   return `
     (() => {
@@ -354,7 +391,7 @@ export function locatorActionJs(action, locator, payload = {}) {
       const locator = ${js(locator)};
       const payload = ${js(payload)};
       const el = bcResolveLocator(locator);
-      if (!el) throw new Error('Element not found');
+      if (!el) return { locator_missing: true };
       if (${js(action)} === 'click') {
         el.scrollIntoView({ block: 'center', inline: 'nearest' });
         el.click();
@@ -372,22 +409,6 @@ export function locatorActionJs(action, locator, payload = {}) {
       }
       if (${js(action)} === 'focus') {
         el.focus();
-        return { ok: true };
-      }
-      if (${js(action)} === 'fill') {
-        const text = String(payload.text || '');
-        el.focus();
-        if (el.isContentEditable) {
-          el.textContent = text;
-        } else {
-          el.value = text;
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        if (payload.submit) {
-          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-        }
         return { ok: true };
       }
       if (${js(action)} === 'select') {
@@ -457,7 +478,7 @@ export function generateSnapshotJs({ interactive = false } = {}) {
         if (!el || skipTags.has(el.tagName)) return false;
         if (!bcIsVisible(el)) return false;
         const role = bcRoleFor(el);
-        if (interactiveOnly) return ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'option'].includes(role);
+        if (interactiveOnly) return ['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'option', 'iframe'].includes(role);
         if (keptRoles.has(role)) return true;
         const text = bcTextFor(el);
         return text.length > 0 && text.length < 200;

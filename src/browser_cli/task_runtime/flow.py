@@ -54,6 +54,8 @@ class Flow:
         scope: str | None = None,
         roles: list[str] | None = None,
         max_lines: int | None = None,
+        tree_only: bool = False,
+        max_bytes: int | None = None,
     ) -> SnapshotResult:
         options: dict[str, Any] = {}
         if compact:
@@ -64,6 +66,10 @@ class Flow:
             options["roles"] = roles
         if max_lines is not None:
             options["max_lines"] = max_lines
+        if tree_only:
+            options["tree_only"] = True
+        if max_bytes is not None:
+            options["max_bytes"] = max_bytes
         self._last_snapshot = self.client.snapshot(
             interactive=interactive, full_page=full_page, **options
         )

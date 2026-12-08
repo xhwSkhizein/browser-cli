@@ -126,6 +126,20 @@ class OperationFailedError(BrowserCliError):
         super().__init__(message, exit_codes.TEMPORARY_FAILURE, error_code)
 
 
+class ActionTimeoutError(OperationFailedError):
+    def __init__(
+        self, stage: str, seconds: float | None, *, error_code: str = error_codes.INTERNAL_ERROR
+    ) -> None:
+        limit = f" after {seconds:g} seconds" if seconds is not None else ""
+        super().__init__(
+            f"Timed out during {stage.replace('_', ' ')}{limit}.", error_code=error_code
+        )
+        self.payload = {
+            "failure_kind": "timeout",
+            "timeout": {"stage": stage, "timeout_seconds": seconds},
+        }
+
+
 class BatchFailedError(OperationFailedError):
     def __init__(self, payload: dict[str, Any]) -> None:
         """Expose a failed batch while retaining its errors and partial results."""
@@ -141,6 +155,14 @@ class OperationCancelledError(OperationFailedError):
             error_code=error_codes.OPERATION_CANCELLED,
         )
         self.payload = {"execution_state": "unknown"}
+
+
+class NoPendingDialogError(OperationFailedError):
+    def __init__(self) -> None:
+        super().__init__(
+            "No native dialog is open on the active page.", error_code="NO_PENDING_DIALOG"
+        )
+        self.payload = {"execution_state": "not_started"}
 
 
 class WorkspaceBindingLostError(OperationFailedError):

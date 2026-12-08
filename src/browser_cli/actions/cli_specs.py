@@ -13,6 +13,7 @@ from typing import Any
 
 RequestBuilder = Callable[[Namespace], dict[str, Any]]
 ArgumentBuilder = Callable[[ArgumentParser], None]
+TRACKABLE_ACTIONS = frozenset({"click", "eval", "eval-on", "press", "fill", "fill-form"})
 
 
 @dataclass(slots=True, frozen=True)
@@ -29,6 +30,30 @@ class ActionSpec:
 def get_action_specs() -> list[ActionSpec]:
     """Describe daemon actions, their CLI arguments, and request builders."""
     return [
+        ActionSpec(
+            "request-status",
+            "Look up your active or tracked browser request.",
+            "Read progress by request ID while a browser action is running or after disconnect.",
+            _add_request_status_arguments,
+            _default_request,
+            False,
+        ),
+        ActionSpec(
+            "navigate",
+            "Navigate the active tab to a URL.",
+            "Visit a URL in the current owned tab, keeping its page ID. Take a fresh snapshot afterwards.",
+            _add_navigate_arguments,
+            _default_request,
+        ),
+        ActionSpec(
+            "network-template-export",
+            "Export an editable template from a captured request.",
+            "Export explicitly selected fields from a finished request on your active tab.",
+            _add_network_template_arguments,
+            _network_template_request,
+            False,
+            "network-template",
+        ),
         ActionSpec(
             "batch",
             "Run a sequence of browser actions as one request.",
@@ -383,15 +408,15 @@ def get_action_specs() -> list[ActionSpec]:
         ),
         ActionSpec(
             "dialog-setup",
-            "Configure automatic dialog handling.",
-            "Automatically accept or dismiss future dialogs for the active tab.",
+            "Configure handling for future dialogs.",
+            "Accept, dismiss, or keep future dialogs open for a separate dialog command.",
             _add_dialog_setup_arguments,
             _default_request,
         ),
         ActionSpec(
             "dialog",
             "Configure one-time dialog handling.",
-            "Handle the next dialog shown by the active tab.",
+            "Respond to a pending dialog on your active tab. Use --current to require one.",
             _add_dialog_arguments,
             _default_request,
         ),
@@ -536,8 +561,19 @@ def _no_arguments(_parser: ArgumentParser) -> None:
     return
 
 
+def _add_request_status_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("request_id", help="ID supplied with --track or reported in blocked_by.")
+
+
 def _add_open_arguments(parser: ArgumentParser) -> None:
     parser.add_argument("url", help="Target URL.")
+
+
+def _add_navigate_arguments(parser: ArgumentParser) -> None:
+    _add_open_arguments(parser)
+    parser.add_argument(
+        "--timeout", type=float, help="Maximum navigation wait in seconds (default: 30)."
+    )
 
 
 def _add_optional_url_arguments(parser: ArgumentParser) -> None:
@@ -570,6 +606,17 @@ def _add_snapshot_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
         "--max-lines", type=int, help="Limit returned tree lines and explicitly report truncation."
     )
+    parser.add_argument(
+        "--tree-only",
+        action="store_true",
+        help="Keep actionable refs in the tree and omit the separate ref summaries.",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        help="Limit compact UTF-8 JSON data size, excluding the response envelope.",
+    )
+    parser.epilog = "Example: browser-cli snapshot -i --role textbox --role button --max-lines 60 --tree-only --max-bytes 8192"
     parser.add_argument(
         "-i",
         "--interactive",
@@ -712,7 +759,10 @@ def _eval_request(args: Namespace) -> dict[str, Any]:
 
 def _add_wait_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
-        "seconds", nargs="?", type=float, help="Seconds to wait when not waiting for text."
+        "seconds",
+        nargs="?",
+        type=float,
+        help="Seconds, including decimals. For example: browser-cli wait 0.35.",
     )
     parser.add_argument("--text", help="Visible text to wait for.")
     parser.add_argument(
@@ -760,7 +810,7 @@ def _add_optional_path_arguments(parser: ArgumentParser) -> None:
 def _add_dialog_setup_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
         "--action",
-        choices=["accept", "dismiss"],
+        choices=["accept", "dismiss", "manual"],
         default="accept",
         help="Default action to take on future dialogs.",
     )
@@ -771,14 +821,15 @@ def _add_dialog_setup_arguments(parser: ArgumentParser) -> None:
 
 
 def _add_dialog_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("--current", action="store_true", help="Require a currently open dialog.")
     parser.add_argument(
         "--dismiss",
         action="store_true",
-        help="Dismiss the next dialog instead of accepting it.",
+        help="Dismiss the dialog instead of accepting it.",
     )
     parser.add_argument(
         "--text",
-        help="Optional prompt text used when accepting the next prompt dialog.",
+        help="Optional prompt text used when accepting a prompt dialog.",
     )
 
 
@@ -796,6 +847,13 @@ def _add_console_arguments(parser: ArgumentParser) -> None:
 
 def _add_network_filter_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
+        "--request-json-eq",
+        action="append",
+        nargs=2,
+        metavar=("POINTER", "JSON"),
+        help="Require an exact JSON request body value at a JSON pointer. May repeat.",
+    )
+    parser.add_argument(
         "--url-contains", help="Only match records whose URL contains this substring."
     )
     parser.add_argument("--url-regex", help="Only match records whose URL matches this regex.")
@@ -810,8 +868,34 @@ def _add_network_filter_arguments(parser: ArgumentParser) -> None:
     )
 
 
+def _add_network_template_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("template_command", choices=["export"])
+    parser.add_argument("request_id", help="Request ID from network or network-wait.")
+    parser.add_argument(
+        "--spec", required=True, metavar="FILE", help="JSON query and body field selections."
+    )
+    parser.epilog = "Example: browser-cli network-template export REQUEST_ID --spec fields.json --output template.json"
+
+
+def _network_template_request(args: Namespace) -> dict[str, Any]:
+    if not args.output:
+        raise ValueError("network-template export requires --output FILE.")
+    try:
+        with Path(args.spec).expanduser().open("rb") as source:
+            content = source.read(65_537)
+        if len(content) > 65_536:
+            raise ValueError
+        spec = json.loads(content)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError("--spec must be a readable JSON file no larger than 64 KiB.") from exc
+    return {"request_id": args.request_id, "spec": spec}
+
+
 def _add_network_wait_arguments(parser: ArgumentParser) -> None:
     _add_network_filter_arguments(parser)
+    parser.add_argument(
+        "--after", help="Only match requests started after this network-start cursor."
+    )
     parser.add_argument(
         "--timeout",
         dest="timeout_seconds",
@@ -918,6 +1002,7 @@ def _default_request(args: Namespace) -> dict[str, Any]:
         "action_request_builder",
         "json",
         "output",
+        "track",
     }
     payload: dict[str, Any] = {}
     for key, value in vars(args).items():

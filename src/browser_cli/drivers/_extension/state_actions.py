@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from browser_cli.errors import OperationFailedError, TabNotFoundError
+from browser_cli.extension.protocol import OPTIONAL_EXTENSION_CAPABILITIES, PROTOCOL_VERSION
 
 if TYPE_CHECKING:
     from browser_cli.extension import ExtensionHub
@@ -17,10 +18,16 @@ class ExtensionDriverStateMixin:
 
     async def ensure_started(self) -> None:
         await self._hub.ensure_started()
-        if self._hub.session is None:
+        session = self._hub.session
+        if session is None:
             raise OperationFailedError(
                 "Browser CLI extension is not connected.",
                 error_code="EXTENSION_UNAVAILABLE",
+            )
+        if not session.hello.is_compatible():
+            raise OperationFailedError(
+                "Reload the Browser CLI extension to use the matching protocol.",
+                error_code="EXTENSION_PROTOCOL_INCOMPATIBLE",
             )
 
     async def stop(self) -> dict[str, Any]:
@@ -80,16 +87,29 @@ class ExtensionDriverStateMixin:
         if session is None:
             from ..models import DriverHealth
 
-            return DriverHealth(name=self.name, available=False, details={"connected": False})
+            return DriverHealth(
+                name=self.name,
+                available=False,
+                details={
+                    "connected": False,
+                    "expected_protocol_version": PROTOCOL_VERSION,
+                },
+            )
         hello = session.hello
         from ..models import DriverHealth
 
         return DriverHealth(
             name=self.name,
-            available=hello.has_required_capabilities(),
+            available=hello.is_usable(),
             details={
                 "connected": True,
                 "extension_version": hello.extension_version,
+                "protocol_version": hello.protocol_version,
+                "expected_protocol_version": PROTOCOL_VERSION,
+                "protocol_compatible": hello.is_compatible(),
+                "missing_optional_capabilities": sorted(
+                    OPTIONAL_EXTENSION_CAPABILITIES - hello.capabilities
+                ),
                 "browser_name": hello.browser_name,
                 "browser_version": hello.browser_version,
                 "capabilities": sorted(hello.capabilities),

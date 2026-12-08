@@ -41,6 +41,8 @@ class CapturePage:
             return {
                 "viewport_width": self.viewport_size["width"],
                 "viewport_height": self.viewport_size["height"],
+                "client_width": self.viewport_size["width"],
+                "client_height": self.viewport_size["height"],
                 "page_width": self.viewport_size["width"],
                 "page_height": 2400,
                 "scroll_x": self.position["x"],
@@ -184,7 +186,7 @@ def test_capture_waits_for_scrollbar_restoration_without_accepting_persistent_ch
                 if self.captured:
                     self.after_reads += 1
                 # Renderer geometry updates may lag metric restoration.
-                result["page_width"] = (
+                result["client_width"] = (
                     1440 if self.captured and (not restores or self.after_reads < 3) else 1425
                 )
             return result
@@ -196,10 +198,47 @@ def test_capture_waits_for_scrollbar_restoration_without_accepting_persistent_ch
     if restores:
         result = asyncio.run(service.screenshot("scrollbar", path=str(output)))
         assert result["capture"]["before"] == result["capture"]["after"]
-        assert result["capture"]["after"]["page_width"] == 1425
+        assert result["capture"]["after"]["client_width"] == 1425
         assert page.after_reads >= 3
         assert output.is_file()
     else:
         with pytest.raises(OperationFailedError, match="Page geometry changed"):
             asyncio.run(service.screenshot("scrollbar", path=str(output)))
         assert not output.exists()
+
+
+@pytest.mark.parametrize("clip", [None, {"x": 15, "y": 325, "width": 40, "height": 40}])
+def test_viewport_and_clip_accept_extent_changes_outside_the_capture(tmp_path, clip):
+    page = CapturePage()
+    screenshot_send = page.cdp.send.side_effect
+    growth = 0
+
+    async def send(method, params):
+        nonlocal growth
+        if method == "Page.captureScreenshot":
+            growth = 120
+        return await screenshot_send(method, params)
+
+    read = page.evaluate
+
+    async def evaluate(script, arg=None):
+        result = await read(script, arg)
+        if script == PAGE_GEOMETRY_JS:
+            result["page_height"] += growth
+        return result
+
+    page.cdp.send.side_effect = send
+    page.evaluate = evaluate
+    service = BrowserService()
+    service._pages["page_1"] = page
+    output = tmp_path / "dynamic.png"
+    result = asyncio.run(service.screenshot("page_1", path=str(output), clip=clip))
+    assert result["capture"]["changed_fields"] == ["page_height"]
+    assert result["capture"]["after"]["scroll_y"] == page.position["y"] == 300
+    assert output.read_bytes() == PNG
+
+
+def test_clip_rejects_extent_changes_inside_the_region():
+    options = CaptureOptions(clip={"x": 0.0, "y": 100.0, "width": 50.0, "height": 200.0})
+    assert options.geometry_conflicts({"page_height": 600}, {"page_height": 200}) == ["page_height"]
+    assert options.geometry_conflicts({"page_height": 600}, {"page_height": 400}) == []

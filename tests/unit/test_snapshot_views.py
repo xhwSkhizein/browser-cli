@@ -16,7 +16,12 @@ from browser_cli.daemon.state import DaemonState
 from browser_cli.errors import RefNotFoundError, StaleSnapshotError
 from browser_cli.refs.generator import SemanticSnapshotGenerator
 from browser_cli.refs.models import SnapshotInput
-from browser_cli.refs.view import SnapshotViewOptions, project_snapshot
+from browser_cli.refs.view import (
+    SnapshotBudgetError,
+    SnapshotViewOptions,
+    project_snapshot,
+    snapshot_json_bytes,
+)
 from browser_cli.task_runtime.client import BrowserCliTaskClient
 from browser_cli.task_runtime.flow import Flow
 from browser_cli.task_runtime.models import FlowContext, SnapshotResult
@@ -58,6 +63,20 @@ def test_compact_keeps_tree_and_every_public_ref_field():
     assert view["view"]["truncated"] is False
     assert "[disabled]" in view["tree"]
     assert [item["nth"] for item in view["refs_summary"] if item.get("name") == "Save"] == [0, 1]
+
+
+def test_tree_only_obeys_utf8_budget_without_clipping_refs_or_json():
+    source = snapshot('- button "保存"\n- button "' + "多字节" * 1200 + '"')
+    first = find(source, "button", "保存")
+    projected = project_snapshot(source, SnapshotViewOptions(tree_only=True, max_bytes=430))
+    assert snapshot_json_bytes(projected) <= 430
+    assert f"[ref={first}]" in projected["tree"]
+    assert "refs_summary" not in projected
+    assert projected["view"]["returned_refs"] == 1
+    assert projected["view"]["truncation_reasons"] == ["max_bytes"]
+    assert len(source.refs) == 2
+    with pytest.raises(SnapshotBudgetError):
+        project_snapshot(source, SnapshotViewOptions(max_bytes=1))
 
 
 def test_scope_role_filters_keep_context_state_and_only_visible_refs():

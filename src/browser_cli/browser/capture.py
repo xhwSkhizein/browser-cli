@@ -12,6 +12,8 @@ from browser_cli.errors import InvalidInputError, OperationFailedError
 PAGE_GEOMETRY_JS = """() => ({
     viewport_width: window.innerWidth,
     viewport_height: window.innerHeight,
+    client_width: document.documentElement.clientWidth,
+    client_height: document.documentElement.clientHeight,
     page_width: Math.max(document.body?.scrollWidth || 0, document.documentElement.scrollWidth),
     page_height: Math.max(document.body?.scrollHeight || 0, document.documentElement.scrollHeight),
     screen_width: window.screen.width,
@@ -103,9 +105,26 @@ class CaptureOptions:
             },
             "device_scale_factor": self.device_scale_factor or geometry["device_scale_factor"],
             "page_dimensions_unchanged": before == after,
+            "changed_fields": [key for key in before if before[key] != after.get(key)],
             "before": before,
             "after": after,
         }
+
+    def geometry_conflicts(self, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+        conflicts = []
+        for key, previous in before.items():
+            current = after[key]
+            axis = {"page_width": ("x", "width"), "page_height": ("y", "height")}.get(key)
+            if axis is not None and not self.full_page:
+                if self.clip is None:
+                    continue
+                start, length = axis
+                end = self.clip[start] + self.clip[length]
+                previous = max(self.clip[start], min(end, previous))
+                current = max(self.clip[start], min(end, current))
+            if previous != current:
+                conflicts.append(key)
+        return conflicts
 
 
 def image_dimensions(content: bytes) -> dict[str, int]:

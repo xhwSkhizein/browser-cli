@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.parse
@@ -17,8 +18,10 @@ from browser_cli.browser.capture import PAGE_GEOMETRY_JS, CaptureOptions, image_
 from browser_cli.browser.context import ContextOptions
 from browser_cli.browser.launch_preflight import ensure_browser_launch_allowed
 from browser_cli.browser.models import BrowserLaunchConfig, default_headless
+from browser_cli.browser.navigation import normalize_url
 from browser_cli.browser.network_capture import PlaywrightNetworkObserver
 from browser_cli.browser.raster import PAINTABLE_VIEWPORT_JS, capture_tiled
+from browser_cli.browser.session import await_observation
 from browser_cli.browser.snapshot import SnapshotCapture, capture_snapshot
 from browser_cli.browser.stealth import (
     build_context_options,
@@ -29,9 +32,11 @@ from browser_cli.browser.stealth import (
 from browser_cli.constants import get_app_paths
 from browser_cli.errors import (
     AmbiguousRefError,
+    BrowserCliError,
     BrowserUnavailableError,
     EmptyContentError,
     InvalidInputError,
+    NoPendingDialogError,
     NoSnapshotContextError,
     OperationFailedError,
     ProfileUnavailableError,
@@ -80,6 +85,7 @@ class BrowserService:
         self._console_handlers: dict[str, Any] = {}
         self._network_observers: dict[str, PlaywrightNetworkObserver] = {}
         self._dialog_handlers: dict[str, Any] = {}
+        self._pending_dialogs: dict[str, Any] = {}
         self._tracing_active = False
         self._video_started: set[str] = set()
         self._pending_video_save_paths: dict[str, str | None] = {}
@@ -213,6 +219,7 @@ class BrowserService:
         self._console_handlers.clear()
         self._network_observers.clear()
         self._dialog_handlers.clear()
+        self._pending_dialogs.clear()
         self._video_started.clear()
         self._pending_video_save_paths.clear()
         self._reusable_startup_pages.clear()
@@ -238,16 +245,25 @@ class BrowserService:
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         await self.ensure_started()
-        async with self._page_create_lock:
-            page = await self._acquire_page()
-            page_id = self._register_page(page, page_id=page_id)
-            if url:
-                await page.goto(
-                    self._normalize_url(url),
-                    wait_until=wait_until,
-                    timeout=(timeout_seconds or 30.0) * 1000.0,
-                )
-            return await self.get_page_summary(page_id)
+        registered = None
+        try:
+            async with self._page_create_lock:
+                page = await self._acquire_page()
+                registered = self._register_page(page, page_id=page_id)
+                if url:
+                    return await self._navigate_page(
+                        registered, url, wait_until, timeout_seconds or 30.0
+                    )
+                return await self.get_page_summary(registered)
+        except (Exception, asyncio.CancelledError) as exc:
+            retained = registered is not None
+            if registered is not None:
+                with contextlib.suppress(Exception):
+                    await self._close_page(registered)
+                    retained = False
+            if isinstance(exc, BrowserCliError) and "navigation" in exc.payload:
+                exc.payload["navigation"]["page_retained"] = retained
+            raise
 
     async def capture_snapshot_input(
         self,
@@ -301,7 +317,7 @@ class BrowserService:
                 page = await self._acquire_page()
                 page_id = self._register_page(page)
             await page.goto(
-                self._normalize_url(url),
+                normalize_url(url),
                 wait_until="load",
                 timeout=self.READ_NAVIGATION_TIMEOUT_SECONDS * 1000.0,
             )
@@ -344,7 +360,12 @@ class BrowserService:
 
     async def get_page_summary(self, page_id: str) -> dict[str, Any]:
         page = self._require_page(page_id)
-        title = await page.title()
+        try:
+            title = await page.title()
+        except Exception as exc:
+            if not self._document_unavailable(exc):
+                raise
+            title = ""
         return {
             "page_id": page_id,
             "url": page.url,
@@ -353,9 +374,10 @@ class BrowserService:
 
     async def get_page_info(self, page_id: str) -> dict[str, Any]:
         page = self._require_page(page_id)
-        title = await page.title()
-        page_metrics = await page.evaluate(
-            """() => ({
+        summary = await self.get_page_summary(page_id)
+        try:
+            page_metrics = await page.evaluate(
+                """() => ({
                 viewport_width: window.innerWidth,
                 viewport_height: window.innerHeight,
                 page_width: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth),
@@ -363,13 +385,31 @@ class BrowserService:
                 scroll_x: window.scrollX,
                 scroll_y: window.scrollY,
             })"""
+            )
+        except Exception as exc:
+            if not self._document_unavailable(exc):
+                raise
+            error = OperationFailedError(
+                "The page document is changing. Retry info when navigation settles.",
+                error_code="PAGE_NAVIGATING",
+            )
+            error.payload["navigation"] = {
+                "stage": "info",
+                "landed_url": page.url or None,
+                "page_retained": True,
+            }
+            raise error from exc
+        return {**summary, **page_metrics}
+
+    @staticmethod
+    def _document_unavailable(exc: Exception) -> bool:
+        return any(
+            reason in str(exc)
+            for reason in (
+                "Execution context was destroyed",
+                "Cannot find context with specified id",
+            )
         )
-        return {
-            "page_id": page_id,
-            "url": page.url,
-            "title": title,
-            **page_metrics,
-        }
 
     async def capture_html(self, page_id: str) -> dict[str, Any]:
         page = self._require_page(page_id)
@@ -412,17 +452,54 @@ class BrowserService:
     async def navigate(
         self, page_id: str, url: str, *, wait_until: str = "load", timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
+        return await self._navigate_page(page_id, url, wait_until, timeout_seconds)
+
+    async def _navigate_page(
+        self, page_id: str, url: str, wait_until: str, timeout_seconds: float
+    ) -> dict[str, Any]:
         page = self._require_page(page_id)
-        await page.goto(
-            self._normalize_url(url), wait_until=wait_until, timeout=timeout_seconds * 1000.0
-        )
+        target = normalize_url(url)
+        try:
+            await page.goto(target, wait_until=wait_until, timeout=timeout_seconds * 1000.0)
+        except Exception as exc:
+            raise self._navigation_error(exc, target, page.url, timeout_seconds) from exc
         return await self.get_page_summary(page_id)
+
+    @staticmethod
+    def _navigation_error(
+        exc: Exception, target: str, landed: str | None, timeout_seconds: float
+    ) -> BrowserCliError:
+        net_error = re.search(r"\bnet::ERR_[A-Z0-9_]+\b", str(exc))
+        timed_out = type(exc).__name__ == "TimeoutError"
+        reason = net_error[0] if net_error else "timeout" if timed_out else "browser_error"
+        error = OperationFailedError(
+            f"Browser navigation failed ({reason}).", error_code="NAVIGATION_FAILED"
+        )
+        error.payload["navigation"] = {
+            "stage": "navigation",
+            "requested_url": target,
+            "landed_url": landed or None,
+            "reason": reason,
+            "page_retained": True,
+        }
+        if timed_out:
+            error.payload.update(
+                {
+                    "failure_kind": "timeout",
+                    "timeout": {"stage": "navigation", "timeout_seconds": timeout_seconds},
+                }
+            )
+        return error
 
     async def reload(
         self, page_id: str, *, wait_until: str = "load", timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
         page = self._require_page(page_id)
-        await page.reload(wait_until=wait_until, timeout=timeout_seconds * 1000.0)
+        target = page.url
+        try:
+            await page.reload(wait_until=wait_until, timeout=timeout_seconds * 1000.0)
+        except Exception as exc:
+            raise self._navigation_error(exc, target, page.url, timeout_seconds) from exc
         return await self.get_page_summary(page_id)
 
     async def go_back(self, page_id: str) -> dict[str, Any]:
@@ -475,9 +552,19 @@ class BrowserService:
         *,
         submit: bool = False,
     ) -> dict[str, Any]:
+        page = self._require_page(page_id)
+        original_url = page.url
         locator = await self._get_locator_by_spec(page_id, locator_spec)
+        if not await locator.is_editable():
+            error = OperationFailedError("The target is read-only, disabled, or cannot be edited.")
+            error.payload = {"execution_state": "not_started", "failure_kind": "not_editable"}
+            raise error
         await locator.fill(text)
         if submit:
+            if page.url != original_url:
+                raise StaleSnapshotError(
+                    "The page URL changed after fill. Check the page before submitting."
+                )
             await locator.press("Enter")
         return {"page_id": page_id, "ref": locator_spec.ref, "filled": True, "submitted": submit}
 
@@ -796,34 +883,20 @@ class BrowserService:
         if text:
             locator = page.get_by_text(text, exact=exact).first
             state = "hidden" if gone else "visible"
-            await self._await_observation(
+            await await_observation(
                 locator.wait_for(state=state, timeout=((seconds or 30.0) * 1000.0))
             )
             return {"page_id": page_id, "text": text, "state": state}
-        await self._await_observation(page.wait_for_timeout((seconds or 1.0) * 1000.0))
+        await await_observation(page.wait_for_timeout((seconds or 1.0) * 1000.0))
         return {"page_id": page_id, "seconds": seconds or 1.0}
-
-    @staticmethod
-    async def _await_observation(observation):
-        """Consume a read-only protocol reply even after its caller is canceled.
-
-        Owned-page close has already destroyed the page before canceling its
-        daemon wait. Canceling the Playwright future as well can orphan the
-        resulting TargetClosedError. Shield only these read-only waits; never
-        replay them or extend this helper to mutating actions.
-        """
-        pending = asyncio.ensure_future(observation)
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
-            raise
 
     async def wait_for_network_idle(
         self, page_id: str, *, timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
         page = self._require_page(page_id)
-        await page.wait_for_load_state("networkidle", timeout=timeout_seconds * 1000.0)
+        await await_observation(
+            page.wait_for_load_state("networkidle", timeout=timeout_seconds * 1000.0)
+        )
         return {"page_id": page_id, "network_idle": True}
 
     async def screenshot(
@@ -934,14 +1007,19 @@ class BrowserService:
         # Wait for the original geometry, but keep rejecting persistent changes.
         for attempt in range(20):
             after = await page.evaluate(PAGE_GEOMETRY_JS)
-            if before == after:
+            conflicts = options.geometry_conflicts(before, after)
+            if not conflicts:
                 break
             if attempt < 19:
                 await asyncio.sleep(0.025)
-        if before != after:
-            raise OperationFailedError(
-                f"Page geometry changed during capture; screenshot was not saved. before={before}, after={after}"
+        if conflicts:
+            error = OperationFailedError(
+                f"Page geometry changed during capture ({', '.join(conflicts)}). Screenshot was not saved."
             )
+            error.payload = {
+                "geometry": {"before": before, "after": after, "changed_fields": conflicts}
+            }
+            raise error
         size = image_dimensions(image_bytes)
         output_path.write_bytes(image_bytes)
         capture = options.metadata(captured, before=before, after=after)
@@ -1004,8 +1082,8 @@ class BrowserService:
     async def start_network_capture(self, page_id: str) -> dict[str, Any]:
         _ = self._require_page(page_id)
         observer = self._require_network_observer(page_id)
-        observer.start_capture()
-        return {"page_id": page_id, "capturing": True}
+        cursor = observer.start_capture()
+        return {"page_id": page_id, "capturing": True, "cursor": cursor}
 
     async def wait_for_network_record(
         self,
@@ -1018,27 +1096,26 @@ class BrowserService:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
+        after: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         _ = self._require_page(page_id)
         observer = self._require_network_observer(page_id)
-        try:
-            record = await observer.wait_for_record(
-                record_filter=NetworkRecordFilter(
-                    url_contains=url_contains,
-                    url_regex=url_regex,
-                    method=method,
-                    status=status,
-                    resource_type=resource_type,
-                    mime_contains=mime_contains,
-                    include_static=include_static,
-                ),
-                timeout_seconds=timeout_seconds,
-            )
-        except TimeoutError as exc:
-            raise OperationFailedError(
-                f"Timed out waiting for a matching network record after {timeout_seconds:.1f}s."
-            ) from exc
+        record = await observer.wait_for_record(
+            record_filter=NetworkRecordFilter(
+                url_contains=url_contains,
+                url_regex=url_regex,
+                method=method,
+                status=status,
+                resource_type=resource_type,
+                mime_contains=mime_contains,
+                include_static=include_static,
+                request_json_eq=request_json_eq,
+            ),
+            timeout_seconds=timeout_seconds,
+            after=after,
+        )
         return {"page_id": page_id, "record": record}
 
     async def get_network_records(
@@ -1052,6 +1129,7 @@ class BrowserService:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
         clear: bool = True,
     ) -> dict[str, Any]:
         _ = self._require_page(page_id)
@@ -1065,16 +1143,21 @@ class BrowserService:
                 resource_type=resource_type,
                 mime_contains=mime_contains,
                 include_static=include_static,
+                request_json_eq=request_json_eq,
             ),
             clear=clear,
         )
-        return {"page_id": page_id, "records": records}
+        return {"page_id": page_id, "records": records, "record_state": "finished"}
 
     async def stop_network_capture(self, page_id: str) -> dict[str, Any]:
         _ = self._require_page(page_id)
         observer = self._require_network_observer(page_id)
         observer.stop_capture()
         return {"page_id": page_id, "capturing": False}
+
+    async def get_network_request(self, page_id: str, request_id: str) -> dict[str, Any]:
+        self._require_page(page_id)
+        return self._require_network_observer(page_id).get_request(request_id)
 
     async def setup_dialog_handler(
         self,
@@ -1090,7 +1173,9 @@ class BrowserService:
                 page.remove_listener("dialog", existing)
 
         async def _handle_dialog(dialog: Any) -> None:
-            if default_action == "accept":
+            if default_action == "manual":
+                self._pending_dialogs[page_id] = dialog
+            elif default_action == "accept":
                 if dialog.type == "prompt" and default_prompt_text is not None:
                     await dialog.accept(default_prompt_text)
                 else:
@@ -1113,8 +1198,18 @@ class BrowserService:
         *,
         accept: bool,
         prompt_text: str | None = None,
+        current: bool = False,
     ) -> dict[str, Any]:
         page = self._require_page(page_id)
+        pending = self._pending_dialogs.pop(page_id, None)
+        if pending is not None:
+            if accept:
+                await pending.accept(prompt_text if pending.type == "prompt" else None)
+            else:
+                await pending.dismiss()
+            return {"page_id": page_id, "handled": True, "accepted": accept, "text": prompt_text}
+        if current:
+            raise NoPendingDialogError()
         existing = self._dialog_handlers.pop(page_id, None)
         if existing is not None:
             with contextlib.suppress(Exception):
@@ -1129,7 +1224,13 @@ class BrowserService:
             else:
                 await dialog.dismiss()
 
-        page.once("dialog", _handle_next_dialog)
+        async def _handle_once(dialog: Any) -> None:
+            if self._dialog_handlers.get(page_id) is _handle_once:
+                self._dialog_handlers.pop(page_id, None)
+            await _handle_next_dialog(dialog)
+
+        page.once("dialog", _handle_once)
+        self._dialog_handlers[page_id] = _handle_once
         return {
             "page_id": page_id,
             "accept": accept,
@@ -1413,13 +1514,14 @@ class BrowserService:
         page = self._require_page(page_id)
         locator = self._ref_resolver.get_locator_from_spec(page, locator_spec)
         if locator is None:
-            raise RefNotFoundError()
-        count = await locator.count()
-        if count == 0:
-            raise StaleSnapshotError()
-        if count > 1:
-            raise AmbiguousRefError()
-        return locator.first
+            error = RefNotFoundError()
+        else:
+            count = await locator.count()
+            if count == 1:
+                return locator.first
+            error = StaleSnapshotError() if count == 0 else AmbiguousRefError()
+        error.payload = {"execution_state": "not_started", "reference": {"page_id": page_id}}
+        raise error
 
     async def _remove_page_handlers(self, page_id: str) -> None:
         page = self._pages.get(page_id)
@@ -1432,6 +1534,7 @@ class BrowserService:
         if network_observer is not None:
             await network_observer.close()
         dialog_handler = self._dialog_handlers.pop(page_id, None)
+        self._pending_dialogs.pop(page_id, None)
         if page is not None and dialog_handler is not None:
             with contextlib.suppress(Exception):
                 page.remove_listener("dialog", dialog_handler)
@@ -1534,13 +1637,6 @@ class BrowserService:
                 str(key): BrowserService._normalize_json_value(item) for key, item in value.items()
             }
         return str(value)
-
-    @staticmethod
-    def _normalize_url(url: str) -> str:
-        lowered = url.lower()
-        if "://" in url or lowered.startswith(("data:", "about:")):
-            return url
-        return f"https://{url}"
 
     @staticmethod
     def _build_search_url(query: str, engine: str) -> str:

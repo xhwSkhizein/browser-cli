@@ -6,10 +6,10 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { BrowserCliClient, BrowserCliError, writeJsonArtifact } from '../browser-cli-client.mjs';
 
-const runtimeVersion = '2026-10-30-owned-page-cancel-v3';
+const runtimeVersion = '2026-12-08-agent-recovery-v5';
 
 async function daemon(t, handle, clientOptions = {}) {
-  const { daemonRuntimeVersion = () => runtimeVersion, rejectRuntime = false, ...options } = clientOptions;
+  const { daemonRuntimeVersion = () => runtimeVersion, rejectRuntime = false, trackSupported = false, ...options } = clientOptions;
   const dir = mkdtempSync('/tmp/bcli-node-');
   const path = join(dir, 'daemon.sock');
   const connections = new Set();
@@ -26,7 +26,7 @@ async function daemon(t, handle, clientOptions = {}) {
           && Object.keys(request.args).every(key => key === 'warmup')) {
           const payload = rejectRuntime
             ? {ok:false, data:{}, meta:{runtime_version:daemonRuntimeVersion()}, error_code:'DAEMON_INCOMPATIBLE'}
-            : success({ runtime_version: daemonRuntimeVersion() });
+            : success({ runtime_version: daemonRuntimeVersion(), ...(trackSupported ? {request_tracking: true} : {}) });
           socket.end(JSON.stringify(payload) + '\n');
         } else handle(request, socket);
       }
@@ -43,6 +43,36 @@ async function daemon(t, handle, clientOptions = {}) {
 
 const success = (data = {}) => ({ ok: true, data, meta: { action: 'eval', runtime_version: runtimeVersion } });
 
+test('tracked timeout reports the caller ID and a read-only query does not replay the action', async t => {
+  const requests = [];
+  const {client} = await daemon(t, (request, socket) => {
+    requests.push(request);
+    if (request.action === 'request-status') socket.end(JSON.stringify(success({phase:'completed'})) + '\n');
+  }, {trackSupported:true});
+  await assert.rejects(client.request('eval', {code:'local test'}, {track:'local-write', timeoutMs:90}), error => {
+    assert.equal(error.code, 'CLIENT_TIMEOUT');
+    assert.equal(error.payload.execution_state, 'unknown');
+    assert.equal(error.payload.meta.request_id, 'local-write');
+    assert.deepEqual(error.payload.meta.timeout, {stage:'client_reply', timeout_seconds:0.09});
+    return true;
+  });
+  assert.deepEqual(await client.requestStatus('local-write'), {phase:'completed'});
+  assert.deepEqual(requests.map(request => request.action), ['eval', 'request-status']);
+  assert.equal(requests[0].track, true);
+  assert.equal(requests[1].args.request_id, 'local-write');
+  assert.equal(requests[0].agent_id, requests[1].agent_id);
+});
+
+test('an incompatible tracking probe or shorter client deadline rejects before the browser action', async t => {
+  const {client} = await daemon(t, () => assert.fail('Browser action must not be dispatched.'));
+  await assert.rejects(client.request('eval', {code:'local test'}, {track:'local-write'}), {code:'DAEMON_INCOMPATIBLE'});
+  await assert.rejects(client.request('wait', {seconds:350}), error => {
+    assert.equal(error.payload.execution_state, 'not_started');
+    assert.equal(error.payload.meta.timeout.browser_wait_seconds, 350);
+    return true;
+  });
+});
+
 test('snapshot views are opt-in, forwarded, and retain truncation metadata', async t => {
   const requests = [];
   const {client} = await daemon(t, (request, socket) => {
@@ -54,6 +84,20 @@ test('snapshot views are opt-in, forwarded, and retain truncation metadata', asy
   const result = await client.snapshot({compact:true, scope:'@deadbeef', roles:['button'], maxLines:2});
   assert.deepEqual(requests[1].args, {interactive:false, full_page:true, compact:true, scope:'@deadbeef', roles:['button'], max_lines:2});
   assert.equal(result.view.truncated, true);
+});
+
+test('byte-limited tree-only snapshots require an acknowledgement and an in-budget data object', async t => {
+  const {client} = await daemon(t, (request, socket) => {
+    assert.equal(request.args.tree_only, true);
+    const bytes = request.args.max_bytes;
+    const view = {tree_only:true, max_bytes:bytes, max_lines:null, matched_lines:2, returned_lines:1, truncated:true, truncation_reasons:['max_bytes']};
+    const data = {tree:bytes === 400 ? '- button "保存" [ref=deadbeef]' : '长'.repeat(200), view};
+    socket.end(JSON.stringify(success(data)) + '\n');
+  });
+  const result = await client.snapshot({treeOnly:true, maxBytes:400});
+  assert.match(result.tree, /ref=deadbeef/);
+  assert.equal(Object.hasOwn(result, 'refs_summary'), false);
+  await assert.rejects(client.snapshot({treeOnly:true, maxBytes:300}), {code:'DAEMON_INCOMPATIBLE'});
 });
 
 for (const batch of [false, true]) {

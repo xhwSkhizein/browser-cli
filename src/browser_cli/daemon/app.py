@@ -3,30 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import traceback
+import math
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from browser_cli import __version__, error_codes
+from browser_cli.actions import TRACKABLE_ACTIONS
 from browser_cli.browser.capture import CaptureOptions
 from browser_cli.browser.context import ContextOptions
 from browser_cli.constants import DEFAULT_PUBLIC_AGENT_ID
 from browser_cli.errors import (
+    ActionTimeoutError,
     BrowserCliError,
     ExtensionCapabilityIncompleteError,
     ExtensionUnavailableError,
     InvalidInputError,
     NoActiveTabError,
+    OperationCancelledError,
     OperationFailedError,
 )
+from browser_cli.network import parse_request_json_conditions
+from browser_cli.network_template import TemplateSelection
 from browser_cli.profiles.discovery import ChromeEnvironment
 from browser_cli.refs.view import SnapshotViewOptions
 from browser_cli.tabs import TabRegistry
 
 from .models import DaemonRequest, DaemonResponse
+from .request_registry import validate_tracking_id
 from .runtime_presentation import build_runtime_presentation
 from .state import DaemonState
 from .transport import DAEMON_RUNTIME_VERSION
@@ -42,11 +49,14 @@ class BrowserDaemonApp:
         self._handlers: dict[str, Handler] = {
             "batch": self._handle_batch,
             "runtime-status": self._handle_runtime_status,
+            "request-status": self._handle_request_status,
             "run-start-read": self._handle_run_start_read,
             "run-status": self._handle_run_status,
             "run-logs": self._handle_run_logs,
             "run-cancel": self._handle_run_cancel,
             "open": self._handle_open,
+            "navigate": self._handle_navigate,
+            "network-template-export": self._handle_network_template_export,
             "search": self._handle_search,
             "tabs": self._handle_tabs,
             "switch-tab": self._handle_switch_tab,
@@ -126,18 +136,59 @@ class BrowserDaemonApp:
 
     async def execute(self, request: DaemonRequest) -> DaemonResponse:
         """Coordinate browser work while keeping status and owned cleanup observable."""
+        if not request.track:
+            return await self._execute_coordinated(request)
+        request.agent_id_source = "explicit" if request.agent_id else "default"
+        request.agent_id = request.agent_id or DEFAULT_PUBLIC_AGENT_ID
+        try:
+            if request.action not in TRACKABLE_ACTIONS:
+                raise InvalidInputError(f"{request.action} does not support request tracking.")
+            progress = self._state.requests.register(
+                request.agent_id, request.request_id, request.action
+            )
+        except BrowserCliError as exc:
+            exc.payload["execution_state"] = "not_started"
+            return self._error_response(exc, request=request)
+        try:
+            response = await self._execute_coordinated(request)
+            progress.execution_state = (
+                "completed" if response.ok else response.execution_state or "unknown"
+            )
+            progress.phase = "completed" if progress.execution_state == "completed" else "failed"
+            progress.error_code = response.error_code
+            progress.failure_kind = response.meta.get("failure_kind")
+            progress.cleanup_failed = bool(response.meta.get("cleanup_failed")) or (
+                not response.ok and progress.execution_state == "completed"
+            )
+            return response
+        except asyncio.CancelledError:
+            progress.phase = "interrupted"
+            progress.error_code = error_codes.OPERATION_CANCELLED
+            raise
+        finally:
+            self._state.requests.finish(request.agent_id, progress)
+
+    async def _execute_coordinated(self, request: DaemonRequest) -> DaemonResponse:
         # Status remains observable during long batches. Browser actions retain
         # TabRegistry's immediate busy-tab errors instead of queuing per agent.
-        observable = request.action in {"run-status", "run-logs", "run-cancel", "run-start-read"}
+        observable = request.action in {
+            "run-status",
+            "run-logs",
+            "run-cancel",
+            "run-start-read",
+            "request-status",
+        }
         observable |= request.action == "runtime-status" and not request.args.get("warmup")
-        if observable and "chrome_environment" not in request.args:
+        if observable and (
+            request.action == "request-status" or "chrome_environment" not in request.args
+        ):
             return await self._execute(request)
         mode: Literal["shared", "batch", "exclusive", "cleanup"]
         if request.action == "batch":
             mode = "batch"
         elif request.action in {"stop", "workspace-rebuild-binding"}:
             mode = "exclusive"
-        elif request.action in {"close", "close-tab"}:
+        elif request.action in {"close", "close-tab", "dialog"}:
             mode = "cleanup"
         else:
             mode = "shared"
@@ -146,6 +197,9 @@ class BrowserDaemonApp:
 
     async def _execute(self, request: DaemonRequest) -> DaemonResponse:
         """Dispatch one request and attach its provenance to success or failure."""
+        request.agent_id_source = request.agent_id_source or (
+            "explicit" if request.agent_id else "default"
+        )
         agent_id = request.agent_id or DEFAULT_PUBLIC_AGENT_ID
         request.agent_id = agent_id
         handler = self._handlers.get(request.action)
@@ -158,7 +212,13 @@ class BrowserDaemonApp:
         command_started = False
         action_completed = False
         end_command = self._state.browser_service.end_command
-        if request.action in {"close", "close-tab"}:
+        existing_backend_only = request.action in {
+            "close",
+            "close-tab",
+            "dialog",
+            "network-template-export",
+        }
+        if existing_backend_only:
             end_command = partial(end_command, allow_rebind=False)
 
         async def cleanup_after_failure() -> dict[str, Any]:
@@ -186,10 +246,10 @@ class BrowserDaemonApp:
                 )
             if request.action == "batch" and "chrome_environment" in request.args:
                 raise InvalidInputError("batch cannot reconfigure the browser profile.")
-            if request.action in {"close", "close-tab"} and "chrome_environment" in request.args:
-                raise InvalidInputError(
-                    "Owned-page cleanup cannot reconfigure the browser profile."
-                )
+            if request.action == "request-status" and "chrome_environment" in request.args:
+                raise InvalidInputError("request-status is read-only.")
+            if existing_backend_only and "chrome_environment" in request.args:
+                raise InvalidInputError("This command only acts on the existing browser profile.")
             self._maybe_configure_browser_environment(request.args)
             if request.action not in {
                 "runtime-status",
@@ -199,12 +259,18 @@ class BrowserDaemonApp:
                 "run-status",
                 "run-logs",
                 "run-cancel",
+                "request-status",
                 "batch",
             }:
                 await self._state.browser_service.begin_command(request.action)
                 command_started = True
             data = await handler(request)
             action_completed = command_started
+            if request.track:
+                progress = self._state.requests.get(request.agent_id, request.request_id)
+                if progress is not None:
+                    progress.phase = "browser_returned"
+                    progress.execution_state = "completed"
             meta = {
                 "action": request.action,
                 "agent_id": agent_id,
@@ -221,6 +287,8 @@ class BrowserDaemonApp:
                     meta["runtime_note"] = "Browser CLI restored extension mode at a safe point."
                 elif runtime_meta.get("driver_reason") == "workspace-binding-rebuilt":
                     meta["runtime_note"] = "Browser CLI rebuilt its owned workspace binding."
+                    if request.action == "tabs":
+                        data["agent_scope"]["workspace_tracking_reset"] = True
             else:
                 meta["driver"] = self._state.browser_service.active_driver_name
             if request.action == "batch" and "context" in data:
@@ -249,13 +317,24 @@ class BrowserDaemonApp:
                 runtime_meta = await cleanup_after_failure()
             # Preserve existing public error codes while giving agents a typed
             # signal for backend deadlines. No action is retried or replayed.
-            if type(exc).__name__ == "TimeoutError":
-                runtime_meta = {**runtime_meta, "failure_kind": "timeout"}
             logger.exception("Unexpected daemon failure in action=%s", request.action)
-            error = OperationFailedError(
-                f"Unexpected daemon failure: {exc}\n{traceback.format_exc()}",
-                error_code=error_codes.INTERNAL_ERROR,
-            )
+            if type(exc).__name__ == "TimeoutError":
+                duration = None
+                with contextlib.suppress(InvalidInputError):
+                    if request.action == "wait":
+                        duration = self._wait_duration(
+                            request.args, "seconds", 30.0 if request.args.get("text") else 1.0
+                        )
+                    elif request.action == "wait-network":
+                        duration = self._wait_duration(request.args, "timeout", 30.0)
+                error = ActionTimeoutError(
+                    "browser_wait" if duration is not None else "browser_action", duration
+                )
+            else:
+                error = OperationFailedError(
+                    "Unexpected daemon failure. See the daemon log for details.",
+                    error_code=error_codes.INTERNAL_ERROR,
+                )
             if action_completed:
                 error.payload["execution_state"] = "completed"
             return self._error_response(
@@ -292,6 +371,9 @@ class BrowserDaemonApp:
         }.get(exc.error_code)
         if failure_kind is not None:
             meta["failure_kind"] = failure_kind
+        for key in ("geometry", "reference", "timeout", "network_wait", "navigation"):
+            if key in exc.payload:
+                meta[key] = exc.payload[key]
         return DaemonResponse.failure(
             error_code=exc.error_code,
             error_message=exc.message,
@@ -308,12 +390,54 @@ class BrowserDaemonApp:
     async def _handle_runtime_status(self, request: DaemonRequest) -> dict[str, Any]:
         warmup = bool(request.args.get("warmup"))
         raw_status = await self._state.browser_service.runtime_status(warmup=warmup)
+        owner = request.agent_id
+        tabs = raw_status.get("tabs") or {}
+        records = [
+            record for record in tabs.get("records", []) if record.get("owner_agent_id") == owner
+        ]
+        active = (tabs.get("active_by_agent") or {}).get(owner)
+        if not any(record["page_id"] == active for record in records):
+            active = None
+        reset = (raw_status.get("last_transition") or {}).get(
+            "driver_reason"
+        ) == "workspace-binding-rebuilt"
         return {
             **raw_status,
+            "tabs": {
+                "count": len(records),
+                "busy_count": sum(bool(record.get("busy")) for record in records),
+                "active_by_agent": {owner: active} if active else {},
+                "records": records,
+            },
+            "agent_scope": self._agent_tab_scope(
+                request,
+                len(records) if "tabs" in raw_status else None,
+                active,
+                workspace_reset=reset,
+            ),
             "runtime_version": DAEMON_RUNTIME_VERSION,
+            "request_tracking": True,
             "package_version": __version__,
             "presentation": build_runtime_presentation(raw_status),
         }
+
+    async def _handle_request_status(self, request: DaemonRequest) -> dict[str, Any]:
+        request_id = self._require_str(request.args, "request_id")
+        validate_tracking_id(request_id)
+        progress = self._state.requests.get(request.agent_id, request_id)
+        if progress is not None:
+            return progress.snapshot()
+        claim = await self._state.tabs.find_active_request(request.agent_id, request_id)
+        if claim is not None:
+            return {
+                **claim,
+                "tracked": False,
+                "phase": "dispatch_started",
+                "execution_state": "unknown",
+            }
+        raise OperationFailedError(
+            "No active or retained request matches this ID.", error_code="REQUEST_NOT_FOUND"
+        )
 
     async def _handle_batch(self, request: DaemonRequest) -> dict[str, Any]:
         commands = request.args.get("commands")
@@ -331,6 +455,7 @@ class BrowserDaemonApp:
                 "run-status",
                 "run-logs",
                 "run-cancel",
+                "request-status",
             }:
                 raise InvalidInputError(f"Action is not allowed in batch: {action}")
             if not isinstance(item.get("args", {}), dict):
@@ -345,6 +470,11 @@ class BrowserDaemonApp:
             raise InvalidInputError("result_mode must be all, last or summary.")
         context_payload = request.args.get("context")
         if context_payload is not None:
+            if any(
+                item["action"] == "dialog-setup" and item.get("args", {}).get("action") == "manual"
+                for item in commands
+            ):
+                raise InvalidInputError("Manual dialogs require a tab outside an isolated batch.")
             options = ContextOptions.from_dict(context_payload)
             tabs = TabRegistry()
             before_driver = self._state.browser_service.active_driver_name
@@ -394,6 +524,7 @@ class BrowserDaemonApp:
                 action=item["action"],
                 args=item.get("args", {}),
                 agent_id=request.agent_id,
+                agent_id_source=request.agent_id_source,
                 request_id=f"{request.request_id}:{index}",
             )
             response = await self._execute(child)
@@ -466,6 +597,17 @@ class BrowserDaemonApp:
         )
         return {"page": page}
 
+    async def _handle_navigate(self, request: DaemonRequest) -> dict[str, Any]:
+        url = self._require_str(request.args, "url")
+        timeout = self._wait_duration(request.args, "timeout", 30.0)
+        page = await self._run_active_page_action(
+            request,
+            lambda page_id: self._state.browser_service.navigate(
+                page_id, url, timeout_seconds=timeout
+            ),
+        )
+        return {"page": page}
+
     async def _handle_search(self, request: DaemonRequest) -> dict[str, Any]:
         query = self._require_str(request.args, "query")
         engine = str(request.args.get("engine") or "duckduckgo")
@@ -519,7 +661,28 @@ class BrowserDaemonApp:
                     "busy": record.busy is not None or record.closing is not None,
                 }
             )
-        return {"tabs": results}
+        return {
+            "tabs": results,
+            "agent_scope": self._agent_tab_scope(request, len(results), current_active),
+        }
+
+    @staticmethod
+    def _agent_tab_scope(
+        request: DaemonRequest,
+        count: int | None,
+        active: str | None,
+        *,
+        workspace_reset: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "agent_id": request.agent_id,
+            "source": request.agent_id_source or "explicit",
+            "visible_tab_count": count,
+            "active_page_id": active,
+            "empty_reason": "unknown" if count is None else "no_owned_tabs" if count == 0 else None,
+            "workspace_tracking_reset": workspace_reset,
+            "next_action": "browser-cli open <url>" if count == 0 else None,
+        }
 
     async def _handle_switch_tab(self, request: DaemonRequest) -> dict[str, Any]:
         """Switch an owned page while retaining its claim through summary capture."""
@@ -625,9 +788,11 @@ class BrowserDaemonApp:
             )
             refs_summary = payload.get("refs_summary", [])
             ref_ids = {str(item.get("ref")) for item in refs_summary if item.get("ref")}
-            await self._state.tabs.update_tab(page_id, last_snapshot_refs=ref_ids)
+            if view is not None and view.tree_only:
+                ref_ids = self._state.browser_service.snapshot_ref_ids(page_id)
             await self._state.tabs.update_tab(
                 page_id,
+                last_snapshot_refs=ref_ids,
                 last_snapshot_id=str(payload.get("snapshot_id") or ""),
                 last_snapshot_ref_count=len(ref_ids),
                 last_snapshot_url=str(payload.get("captured_url") or ""),
@@ -687,7 +852,13 @@ class BrowserDaemonApp:
 
     async def _handle_fill(self, request: DaemonRequest) -> dict[str, Any]:
         ref = self._require_str(request.args, "ref")
-        text = self._require_str(request.args, "text")
+        text = request.args.get("text")
+        if not isinstance(text, str):
+            error = InvalidInputError(
+                "text must be a string. Use an empty string to clear the field."
+            )
+            error.payload["execution_state"] = "not_started"
+            raise error
         submit = bool(request.args.get("submit"))
         return await self._run_active_page_action(
             request,
@@ -858,8 +1029,8 @@ class BrowserDaemonApp:
         )
 
     async def _handle_wait(self, request: DaemonRequest) -> dict[str, Any]:
-        seconds = self._optional_float(request.args, "seconds")
         text = request.args.get("text")
+        seconds = self._wait_duration(request.args, "seconds", 30.0 if text else 1.0)
         gone = bool(request.args.get("gone"))
         exact = bool(request.args.get("exact"))
         return await self._run_active_page_action(
@@ -874,7 +1045,7 @@ class BrowserDaemonApp:
         )
 
     async def _handle_wait_network(self, request: DaemonRequest) -> dict[str, Any]:
-        timeout_seconds = self._optional_float(request.args, "timeout") or 30.0
+        timeout_seconds = self._wait_duration(request.args, "timeout", 30.0)
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.wait_for_network_idle(
@@ -934,9 +1105,33 @@ class BrowserDaemonApp:
             request, self._state.browser_service.start_network_capture
         )
 
+    async def _handle_network_template_export(self, request: DaemonRequest) -> dict[str, Any]:
+        request_id = self._require_str(request.args, "request_id")
+        try:
+            validate_tracking_id(request_id)
+            spec = TemplateSelection.from_dict(request.args.get("spec"))
+        except InvalidInputError as exc:
+            exc.payload["execution_state"] = "not_started"
+            raise
+
+        async def read_record(page_id: str) -> dict[str, Any]:
+            record = await self._state.browser_service.get_network_request(page_id, request_id)
+            return {"template": spec.build(record)}
+
+        return await self._run_active_page_action(request, read_record)
+
     async def _handle_network_wait(self, request: DaemonRequest) -> dict[str, Any]:
         filters = self._network_filters_from_request(request.args)
-        timeout_seconds = self._optional_float(request.args, "timeout_seconds") or 30.0
+        if "after" in request.args:
+            cursor = request.args["after"]
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 128:
+                error = InvalidInputError(
+                    "Use the cursor returned by network-start.", error_code="INVALID_NETWORK_CURSOR"
+                )
+                error.payload["execution_state"] = "not_started"
+                raise error
+            filters["after"] = cursor
+        timeout_seconds = self._wait_duration(request.args, "timeout_seconds", 30.0)
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.wait_for_network_record(
@@ -963,8 +1158,8 @@ class BrowserDaemonApp:
 
     async def _handle_dialog_setup(self, request: DaemonRequest) -> dict[str, Any]:
         action = str(request.args.get("action") or "accept")
-        if action not in {"accept", "dismiss"}:
-            raise InvalidInputError("action must be accept or dismiss.")
+        if action not in {"accept", "dismiss", "manual"}:
+            raise InvalidInputError("action must be accept, dismiss or manual.")
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.setup_dialog_handler(
@@ -976,12 +1171,18 @@ class BrowserDaemonApp:
 
     async def _handle_dialog(self, request: DaemonRequest) -> dict[str, Any]:
         accept = not bool(request.args.get("dismiss"))
+        prompt_text = self._optional_str(request.args, "text")
+        tab = await self._state.tabs.get_active_tab(request.agent_id)
+        if tab.closing is not None:
+            raise OperationCancelledError()
+        if tab.busy is not None or request.args.get("current"):
+            return await self._state.browser_service.handle_dialog(
+                tab.page_id, accept=accept, prompt_text=prompt_text, current=True
+            )
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.handle_dialog(
-                page_id,
-                accept=accept,
-                prompt_text=self._optional_str(request.args, "text"),
+                page_id, accept=accept, prompt_text=prompt_text
             ),
         )
 
@@ -1047,7 +1248,7 @@ class BrowserDaemonApp:
     async def _handle_verify_text(self, request: DaemonRequest) -> dict[str, Any]:
         text = self._require_str(request.args, "text")
         exact = bool(request.args.get("exact"))
-        timeout = self._optional_float(request.args, "timeout") or 5.0
+        timeout = self._wait_duration(request.args, "timeout", 5.0)
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.verify_text(
@@ -1058,7 +1259,7 @@ class BrowserDaemonApp:
     async def _handle_verify_visible(self, request: DaemonRequest) -> dict[str, Any]:
         role = self._require_str(request.args, "role")
         name = self._require_str(request.args, "name")
-        timeout = self._optional_float(request.args, "timeout") or 5.0
+        timeout = self._wait_duration(request.args, "timeout", 5.0)
         return await self._run_active_page_action(
             request,
             lambda page_id: self._state.browser_service.verify_visible(
@@ -1162,6 +1363,10 @@ class BrowserDaemonApp:
             request_id=request.request_id,
             command=request.action,
         ) as tab:
+            if request.track:
+                progress = self._state.requests.get(request.agent_id, request.request_id)
+                if progress is not None:
+                    progress.dispatched(tab.page_id)
             payload = await operation(tab.page_id)
             await self._state.tabs.check_claim(page_id=tab.page_id, request_id=request.request_id)
             try:
@@ -1229,8 +1434,34 @@ class BrowserDaemonApp:
             raise InvalidInputError(f"{key} must be a number.") from exc
 
     @classmethod
+    def _wait_duration(cls, args: dict[str, Any], key: str, default: float) -> float:
+        try:
+            seconds = cls._optional_float(args, key)
+            if seconds is None:
+                return default
+            if (
+                math.isfinite(seconds)
+                and 0 < seconds <= 2_147_483
+                and not isinstance(args.get(key), bool)
+            ):
+                return seconds
+            raise InvalidInputError(
+                f"{key} must be a positive duration in seconds (up to 2147483)."
+            )
+        except InvalidInputError as exc:
+            exc.payload["execution_state"] = "not_started"
+            raise
+
+    @classmethod
     def _network_filters_from_request(cls, args: dict[str, Any]) -> dict[str, Any]:
+        request_json_eq = args.get("request_json_eq")
+        try:
+            parse_request_json_conditions(request_json_eq)
+        except InvalidInputError as exc:
+            exc.payload["execution_state"] = "not_started"
+            raise
         return {
+            **({"request_json_eq": request_json_eq} if request_json_eq else {}),
             "url_contains": cls._optional_str(args, "url_contains"),
             "url_regex": cls._optional_str(args, "url_regex"),
             "method": cls._optional_str(args, "method"),

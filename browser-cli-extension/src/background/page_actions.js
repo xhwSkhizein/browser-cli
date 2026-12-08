@@ -1,4 +1,5 @@
 import { setViewport } from '../debugger.js';
+import { navigateManagedTab } from './navigation.js';
 import {
   captureHtmlJs,
   generateSnapshotJs,
@@ -30,16 +31,14 @@ export function createPageHandlers(context) {
     },
     async navigate(payload) {
       const tab = await context.getManagedTab(payload.tab_id);
-      await chrome.tabs.update(tab.id, { url: payload.url });
-      await context.waitForLoad(tab.id, Number(payload.timeout_seconds || 30));
-      const refreshed = await chrome.tabs.get(tab.id);
+      const refreshed = await navigateManagedTab(tab.id, () => chrome.tabs.update(tab.id, {url: payload.url}),
+        context.waitForLoad, {target: payload.url, timeout: Number(payload.timeout_seconds || 30)});
       return { url: refreshed.url || payload.url || '', title: refreshed.title || '' };
     },
     async reload(payload) {
-      await context.getManagedTab(payload.tab_id);
-      await chrome.tabs.reload(payload.tab_id);
-      await context.waitForLoad(payload.tab_id, Number(payload.timeout_seconds || 30));
-      const tab = await chrome.tabs.get(payload.tab_id);
+      const current = await context.getManagedTab(payload.tab_id);
+      const tab = await navigateManagedTab(current.id, () => chrome.tabs.reload(current.id), context.waitForLoad,
+        {target: current.url, timeout: Number(payload.timeout_seconds || 30)});
       return { url: tab.url || '', title: tab.title || '' };
     },
     async 'go-back'(payload) {

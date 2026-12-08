@@ -127,7 +127,7 @@ test('ensureAttached still rejects truly non-debuggable tabs', async (t) => {
   )
 })
 
-function captureChromeStub({ fail = false, dpr = 2, zoom = 1, images = ['aW1hZ2U='], reflowBeyondViewport = false } = {}) {
+function captureChromeStub({ fail = false, dpr = 2, zoom = 1, images = ['aW1hZ2U='], reflowBeyondViewport = false, changeOnCapture } = {}) {
   const native = { viewport_width: 1000, viewport_height: 700, page_width: 1000, page_height: 2400, scroll_x: 0, scroll_y: 300, device_scale_factor: dpr };
   let geometry = { ...native };
   const commands = [];
@@ -146,6 +146,7 @@ function captureChromeStub({ fail = false, dpr = 2, zoom = 1, images = ['aW1hZ2U
         if (method === 'Page.captureScreenshot') {
           if (fail) throw new Error('capture failed');
           if (reflowBeyondViewport && params.captureBeyondViewport) geometry.page_height += 4;
+          changeOnCapture?.(geometry);
           return { data: images[Math.min(imageIndex++, images.length - 1)] };
         }
         return { result: { value: true } };
@@ -176,6 +177,67 @@ test('viewport capture avoids virtualized-page reflow and still rejects real geo
   assert.deepEqual(capture.before, capture.after);
   assert.equal(stub.commands.find(command => command.method === 'Page.captureScreenshot').params.captureBeyondViewport, false);
   await assert.rejects(captureScreenshot(46, {fullPage:true}), /Page geometry changed during capture/);
+});
+
+test('document growth outside a viewport or clip does not invalidate the screenshot', async t => {
+  captureChromeStub({changeOnCapture: geometry => {geometry.page_height += 90;}});
+  t.after(() => { delete globalThis.chrome; });
+  const {captureScreenshot} = await loadDebuggerModule();
+  for (const options of [{}, {clip: {x: 10, y: 325, width: 40, height: 40}}]) {
+    const {capture} = await captureScreenshot(46, options);
+    assert.equal(capture.page_dimensions_unchanged, false);
+    assert.deepEqual(capture.changed_fields, ['page_height']);
+    assert.equal(capture.after.scroll_y, capture.before.scroll_y);
+  }
+  await assert.rejects(captureScreenshot(46, {fullPage: true}), error => {
+    assert.deepEqual(error.browserDetails.geometry.changed_fields, ['page_height']);
+    return true;
+  });
+});
+
+test('network cursor correlates request starts and body types through delayed completions', async t => {
+  let event;
+  const {registerDebuggerListeners, startNetworkCapture, waitForNetworkRecord, getNetworkRecords, getNetworkRequest, invalidateNetworkCursors} = await loadDebuggerModule();
+  globalThis.chrome = {
+    tabs: {async get(id) {return {id, url:'https://fixture.test/'};}, onRemoved: {addListener() {}}},
+    debugger: {async attach() {}, async sendCommand(_target, method) {
+      if (method === 'Network.getResponseBody') return {body: 'result'};
+      return {};
+    }, onDetach: {addListener() {}}, onEvent: {addListener(listener) {event = listener;}}},
+  };
+  t.after(() => { delete globalThis.chrome; });
+  registerDebuggerListeners();
+  await startNetworkCapture(59);
+  const start = (id, operation, value) => event({tabId:59}, 'Network.requestWillBeSent', {
+    requestId:id, type:'Fetch', request:{url:'https://fixture.test/effects', method:'POST', postData:JSON.stringify({operation, nested:[value]})},
+  });
+  const headers = id => event({tabId:59}, 'Network.responseReceived', {
+    requestId:id, type:'Fetch', response:{status:200, mimeType:'text/plain'},
+  });
+  const finish = id => event({tabId:59}, 'Network.loadingFinished', {requestId:id});
+  start('old', 'search', true);
+  const {cursor} = await startNetworkCapture(59);
+  start('paging', 'paging', true);
+  start('numeric', 'search', 1);
+  start('wanted', 'search', true);
+  for (const id of ['old', 'numeric', 'paging']) { headers(id); finish(id); }
+  headers('wanted');
+  const filter = {request_json_eq:[['/operation', '"search"'], ['/nested/0', 'true']]};
+  await assert.rejects(waitForNetworkRecord(59, filter, {after:cursor, timeoutMs:5}), error => {
+    assert.equal(error.browserDetails.network_wait.matching_request_pending, true);
+    assert.equal(error.browserDetails.network_wait.matching_response_headers_received, true);
+    return true;
+  });
+  const waiting = waitForNetworkRecord(59, filter, {after:cursor, timeoutMs:1000});
+  finish('wanted');
+  const wanted = await waiting;
+  assert.equal(wanted.start_sequence, 4);
+  assert.equal((await getNetworkRecords(59, filter)).length, 2);
+  assert.deepEqual(getNetworkRequest(59, wanted.request_id), {method:'POST', url:'https://fixture.test/effects', request_post_data:'{"operation":"search","nested":[true]}'});
+  assert.throws(() => getNetworkRequest(60, wanted.request_id), {code:'NETWORK_REQUEST_NOT_FOUND'});
+  assert.equal((await waitForNetworkRecord(59, filter, {after:cursor})).start_sequence, 4);
+  invalidateNetworkCursors();
+  await assert.rejects(waitForNetworkRecord(59, filter, {after:cursor}), {code:'INVALID_NETWORK_CURSOR'});
 });
 
 test('temporary screenshot viewport restores an existing explicit viewport', async (t) => {

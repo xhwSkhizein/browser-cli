@@ -185,7 +185,7 @@ test('failed navigation and failed network setup remove the owned debugging tab'
   for (const failure of [{failLoad:true}, {failNetwork:true}]) {
     await t.test(JSON.stringify(failure), async t => {
       const {manager, state, tabs, calls} = setup(t, failure);
-      await assert.rejects(manager.openTab('https://broken.test'), /Navigation failed|Network unavailable/);
+      await assert.rejects(manager.openTab('https://broken.test'), /navigation failed|Network unavailable/);
       assert.deepEqual([...tabs.keys()], [1]);
       assert.equal(state.managedTabIds.size, 0);
       assert.equal(calls.filter(([action]) => action === 'remove').length, 1);

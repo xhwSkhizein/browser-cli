@@ -16,9 +16,18 @@ class BrowserCliTaskClient:
     def __init__(self, *, chrome_environment: ChromeEnvironment | None = None) -> None:
         self._chrome_environment = chrome_environment
 
-    def invoke(self, action: str, **args: Any) -> dict[str, Any]:
-        response = send_command(action, args)
+    def invoke(self, action: str, *, track: str | None = None, **args: Any) -> dict[str, Any]:
+        response = (
+            send_command(action, args, track=track)
+            if track is not None
+            else send_command(action, args)
+        )
         return dict(response.get("data") or {})
+
+    def request_status(self, request_id: str) -> dict[str, Any]:
+        return send_command("request-status", {"request_id": request_id}, start_if_needed=False)[
+            "data"
+        ]
 
     def command(self, action: str, **args: Any) -> dict[str, Any]:
         return self.invoke(action, **args)
@@ -67,6 +76,9 @@ class BrowserCliTaskClient:
     def open(self, url: str) -> dict[str, Any]:
         return self.invoke("open", url=url).get("page", {})
 
+    def navigate(self, url: str, *, timeout: float = 30.0) -> dict[str, Any]:
+        return self.invoke("navigate", url=url, timeout=timeout).get("page", {})
+
     def search(self, query: str, *, engine: str = "duckduckgo") -> dict[str, Any]:
         return self.invoke("search", query=query, engine=engine).get("page", {})
 
@@ -79,6 +91,8 @@ class BrowserCliTaskClient:
         scope: str | None = None,
         roles: list[str] | None = None,
         max_lines: int | None = None,
+        tree_only: bool = False,
+        max_bytes: int | None = None,
     ) -> SnapshotResult:
         options: dict[str, Any] = {}
         if compact:
@@ -89,6 +103,10 @@ class BrowserCliTaskClient:
             options["roles"] = roles
         if max_lines is not None:
             options["max_lines"] = max_lines
+        if tree_only:
+            options["tree_only"] = True
+        if max_bytes is not None:
+            options["max_bytes"] = max_bytes
         return SnapshotResult.from_payload(
             self.invoke("snapshot", interactive=interactive, full_page=full_page, **options)
         )

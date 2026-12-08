@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import time
+from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
-from urllib.parse import urlparse
+from threading import Lock, Thread
+from urllib.parse import parse_qs, urlparse
 
 
 def document(content: str, script: str = "") -> str:
@@ -73,21 +77,69 @@ RESILIENCE = document(
     };""",
 )
 
-PAGES = {"/account": ACCOUNT, "/form": FORM, "/list": LIST, "/resilience": RESILIENCE}
+RECOVERY = document(
+    """<h1>Recovery</h1>
+    <form><input aria-label="Plain" value="old">
+    <div role="textbox" aria-label="Editor" contenteditable="true" style="white-space: pre-wrap">old line
+another line</div>
+    <div role="textbox" aria-label="Editor" contenteditable="true">untouched</div>
+    <textarea aria-label="Readonly" readonly>readonly</textarea>
+    <button id="save">Save document</button></form>
+    <div id="color" style="position:fixed;top:0;left:0;width:40px;height:40px;background:#f00"></div>
+    <div id="below" style="height:3000px"></div>""",
+    """const editor = document.querySelector('[contenteditable]');
+    window.editorValue = editor.innerText;
+    editor.addEventListener('input', event => {
+      if (event.isTrusted) window.editorValue = editor.innerText;
+    });
+    window.sendFixture = (operation, value, delay = 0) => fetch('/effects', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({operation, nested: [value], delay}),
+    });
+    document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault();
+      window.sendFixture('save', window.editorValue);
+    });""",
+)
+
+PAGES = {
+    "/account": ACCOUNT,
+    "/form": FORM,
+    "/list": LIST,
+    "/resilience": RESILIENCE,
+    "/recovery": RECOVERY,
+}
+
+
+class WorkflowServer(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), WorkflowHandler)
+        self.effects: Counter[str] = Counter()
+        self.effects_lock = Lock()
 
 
 class WorkflowHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/seed":
             body = b"Local simulated sign-in state prepared"
             self.send_response(200)
             self.send_header(
                 "Set-Cookie", "workflow-fixture=local; HttpOnly; SameSite=Strict; Path=/"
             )
+        elif path == "/redirect":
+            body = b"Redirecting"
+            self.send_response(302)
+            self.send_header("Location", "/recovery")
         elif path == "/account" and "workflow-fixture=local" not in self.headers.get("Cookie", ""):
             body = b"Sign in required"
             self.send_response(401)
+        elif path == "/effects":
+            (operation,) = parse_qs(parsed.query).get("operation", [""])
+            with self.server.effects_lock:
+                body = str(self.server.effects[operation]).encode()
+            self.send_response(200)
         elif path in PAGES:
             body = PAGES[path].encode("utf-8")
             self.send_response(200)
@@ -98,11 +150,29 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         # Fixtures have no network dependencies, even if page markup changes later.
+        connect = "'self'" if path == "/recovery" else "'none'"
         self.send_header(
-            "Content-Security-Policy", "default-src 'self' 'unsafe-inline'; connect-src 'none'"
+            "Content-Security-Policy", f"default-src 'self' 'unsafe-inline'; connect-src {connect}"
         )
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if urlparse(self.path).path != "/effects":
+            self.send_error(404)
+            return
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        value = json.loads(body)
+        with self.server.effects_lock:
+            self.server.effects[value["operation"]] += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.flush()
+        time.sleep(value["delay"])
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(body)
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         pass
@@ -110,7 +180,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def workflow_server():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), WorkflowHandler)
+    server = WorkflowServer()
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

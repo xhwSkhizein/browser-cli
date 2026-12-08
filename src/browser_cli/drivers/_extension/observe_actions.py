@@ -2,9 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+
+from browser_cli.errors import ExtensionCapabilityIncompleteError
 
 
 class ExtensionDriverObserveActionsMixin:
+    async def _require_network_correlation(self) -> None:
+        session = await self._require_session()
+        if "network-correlation" not in session.hello.capabilities:
+            raise ExtensionCapabilityIncompleteError(
+                "Reload the Browser CLI extension to use network cursors or request body filters."
+            )
+
     async def wait(
         self,
         page_id: str,
@@ -71,8 +81,12 @@ class ExtensionDriverObserveActionsMixin:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
+        after: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, object]:
+        if after is not None or request_json_eq:
+            await self._require_network_correlation()
         payload = await self._page_command(
             page_id,
             "network-wait",
@@ -84,6 +98,8 @@ class ExtensionDriverObserveActionsMixin:
                 "resource_type": resource_type,
                 "mime_contains": mime_contains,
                 "include_static": include_static,
+                **({"after": after} if after is not None else {}),
+                **({"request_json_eq": request_json_eq} if request_json_eq else {}),
                 "timeout_seconds": timeout_seconds,
             },
         )
@@ -101,8 +117,11 @@ class ExtensionDriverObserveActionsMixin:
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
         clear: bool = True,
     ) -> dict[str, object]:
+        if request_json_eq:
+            await self._require_network_correlation()
         payload = await self._page_command(
             page_id,
             "network",
@@ -114,6 +133,7 @@ class ExtensionDriverObserveActionsMixin:
                 "resource_type": resource_type,
                 "mime_contains": mime_contains,
                 "include_static": include_static,
+                **({"request_json_eq": request_json_eq} if request_json_eq else {}),
                 "clear": clear,
             },
         )
@@ -123,6 +143,18 @@ class ExtensionDriverObserveActionsMixin:
     async def stop_network_capture(self, page_id: str) -> dict[str, object]:
         payload = await self._page_command(page_id, "network-stop", {})
         return {"page_id": page_id, **payload}
+
+    async def get_network_request(self, page_id: str, request_id: str) -> dict[str, Any]:
+        session = await self._require_session()
+        if "network-template-source" not in session.hello.capabilities:
+            error = ExtensionCapabilityIncompleteError(
+                "Reload the Browser CLI extension to export request templates."
+            )
+            error.payload["execution_state"] = "not_started"
+            raise error
+        return await self._page_command(
+            page_id, "network-template-source", {"request_id": request_id}
+        )
 
     async def _materialize_network_body_artifacts(
         self, payload: dict[str, object], *, page_id: str

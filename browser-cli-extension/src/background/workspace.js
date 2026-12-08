@@ -33,7 +33,9 @@ export function createWorkspaceHandlers(context) {
     },
     /** Open a managed tab and persist its daemon page identifier. */
     async 'open-tab'(payload) {
-      const tab = await context.openTab(payload.url || 'about:blank', { observeNetwork: payload.observe_network !== false });
+      const tab = await context.openTab(payload.url || 'about:blank', {
+        observeNetwork: payload.observe_network !== false, timeoutSeconds: payload.timeout_seconds ?? 30,
+      });
       if (payload.page_id) {
         context.state.pageIdByTabId.set(tab.id, String(payload.page_id));
       }

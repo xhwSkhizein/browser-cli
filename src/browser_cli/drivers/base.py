@@ -190,6 +190,8 @@ class BrowserDriver(ABC):
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
+        after: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]: ...
 
@@ -205,11 +207,15 @@ class BrowserDriver(ABC):
         resource_type: str | None = None,
         mime_contains: str | None = None,
         include_static: bool = False,
+        request_json_eq: list[list[str]] | None = None,
         clear: bool = True,
     ) -> dict[str, Any]: ...
 
     @abstractmethod
     async def stop_network_capture(self, page_id: str) -> dict[str, Any]: ...
+
+    @abstractmethod
+    async def get_network_request(self, page_id: str, request_id: str) -> dict[str, Any]: ...
 
     @abstractmethod
     async def get_cookies(
@@ -368,6 +374,7 @@ class BrowserDriver(ABC):
         *,
         accept: bool,
         prompt_text: str | None = None,
+        current: bool = False,
     ) -> dict[str, Any]: ...
 
     @abstractmethod

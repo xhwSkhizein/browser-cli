@@ -22,6 +22,9 @@ class _FakeHello:
     def has_core_capabilities(self) -> bool:
         return self.core
 
+    def is_usable(self) -> bool:
+        return self.core
+
     def missing_required_capabilities(self) -> list[str]:
         return [] if self.core else ["snapshot"]
 

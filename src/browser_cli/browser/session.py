@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
 from types import TracebackType
-from typing import Any
+from typing import Any, TypeVar
 
 from browser_cli.browser.launch_preflight import ensure_browser_launch_allowed
 from browser_cli.browser.models import BrowserLaunchConfig
@@ -15,6 +17,18 @@ from browser_cli.browser.stealth import (
     build_launch_args,
 )
 from browser_cli.errors import BrowserUnavailableError, ProfileUnavailableError, TemporaryReadError
+
+_ObservationResult = TypeVar("_ObservationResult")
+
+
+async def await_observation(observation: Awaitable[_ObservationResult]) -> _ObservationResult:
+    """Consume a read-only Playwright reply even if the waiting task is canceled."""
+    pending = asyncio.ensure_future(observation)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        raise
 
 
 class BrowserSession:

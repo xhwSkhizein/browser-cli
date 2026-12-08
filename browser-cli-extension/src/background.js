@@ -7,7 +7,7 @@ import {
   buildWsUrl,
 } from './protocol.js';
 import { locatorActionJs } from './page_runtime.js';
-import { disposeNetworkSession, evaluateExpression as executeExpression, registerDebuggerListeners } from './debugger.js';
+import { disposeNetworkSession, evaluateExpression as executeExpression, invalidateNetworkCursors, observationTimeout, registerDebuggerListeners } from './debugger.js';
 import { createWorkspaceTabs } from './background/workspace_tabs.js';
 import { createArtifactHandlers } from './background/artifact_actions.js';
 import { createDialogHandlers } from './background/dialog_actions.js';
@@ -246,6 +246,7 @@ async function connectOnce() {
   /** Publish a handshake only while this socket still owns the connection. */
   socket.onopen = async () => {
     if (state.ws !== socket) return;
+    invalidateNetworkCursors();
     state.reconnectBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
     setConnectionStatus('connected');
     startKeepAlive(socket);
@@ -334,16 +335,16 @@ async function reconnectNow() {
   await connect();
 }
 
-async function waitForLoad(tabId, timeoutSeconds = 30) {
-  const deadline = Date.now() + timeoutSeconds * 1000;
-  while (Date.now() < deadline) {
+async function waitForLoad(tabId, timeoutSeconds = 30, signal) {
+  const deadline = performance.now() + timeoutSeconds * 1000;
+  while (!signal?.aborted && performance.now() < deadline) {
     const tab = await chrome.tabs.get(tabId);
-    if (tab.status === 'complete') {
+    if (tab.status === 'complete' && !tab.pendingUrl) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Timed out waiting for tab load');
+  if (!signal?.aborted) throw observationTimeout(timeoutSeconds, 'navigation');
 }
 
 async function getManagedTab(tabId) {
@@ -432,9 +433,10 @@ async function handleRequest(payload) {
       type: 'response',
       id,
       ok: false,
-      error_code: error?.code === 'EXTENSION_RUNTIME_UNHEALTHY'
+      error_code: ['EXTENSION_RUNTIME_UNHEALTHY', 'INVALID_NETWORK_CURSOR', 'NAVIGATION_FAILED', 'NETWORK_REQUEST_NOT_FOUND', 'NETWORK_REQUEST_NOT_FINISHED'].includes(error?.code)
         ? error.code : 'EXTENSION_ACTION_FAILED',
       error_message: error instanceof Error ? error.message : String(error),
+      ...(error?.browserDetails ? {data: error.browserDetails} : {}),
     };
   } finally {
     activeRequests -= 1;

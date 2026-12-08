@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 
 from browser_cli import __version__, exit_codes
-from browser_cli.actions import get_action_specs
+from browser_cli.actions import TRACKABLE_ACTIONS, get_action_specs
 from browser_cli.agent_scope import resolve_agent_id
 from browser_cli.cli.error_hints import next_hint_for_error
 from browser_cli.commands.action import run_action_command
@@ -32,6 +33,18 @@ from browser_cli.outputs.json import CommandResult, render_json_error
 class CliArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         """Raise an unstarted input error for the shared JSON error renderer."""
+        match = re.search(r"invalid choice: '([^']+)'", message)
+        replacements = {"switch": "switch-tab", "goto": "navigate", "run-info": "run-status"}
+        if match and match[1] in replacements and self.prog == "browser-cli":
+            message = (
+                f"Unknown command '{match[1]}'. Use browser-cli {replacements[match[1]]} --help."
+            )
+        elif message.startswith("unrecognized arguments:") and re.search(
+            r"\s--page(?:-id)?(?:\s|=|$)", message
+        ):
+            message = (
+                "Select an owned tab with browser-cli switch-tab PAGE_ID, then rerun the action."
+            )
         error = InvalidInputError(message)
         error.payload = {"execution_state": "not_started"}
         raise error
@@ -39,7 +52,18 @@ class CliArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     """Register local commands and the daemon action catalog on one parser."""
-    parser = CliArgumentParser(prog="browser-cli")
+    parser = CliArgumentParser(
+        prog="browser-cli",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Common workflows:\n"
+            "  Tabs: open URL creates a tab. tabs lists yours. switch-tab PAGE_ID selects one.\n"
+            "  Navigation: navigate URL visits a URL in the selected tab. page-reload reloads it.\n"
+            "  Observe: snapshot -i --role button --tree-only --max-bytes 8192\n"
+            "  Recover: status --json checks health. run-status RUN_ID polls an async read.\n"
+            "  JSON: open returns data.page. snapshot returns data.tree. batch has data.success."
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -260,6 +284,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reset Browser CLI runtime and restart the daemon/browser backend.",
         description="Clear Browser CLI runtime state, restart the daemon, and print the refreshed status.",
     )
+    reload_parser.add_argument(
+        "--json", action="store_true", help="Return a machine-readable lifecycle receipt."
+    )
     reload_parser.set_defaults(handler=run_reload_command)
 
     workspace_parser = subparsers.add_parser(
@@ -346,6 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
             description=spec.description,
         )
         spec.add_arguments(action_parser)
+        if spec.name in TRACKABLE_ACTIONS:
+            action_parser.add_argument(
+                "--track", metavar="ID", help="Use a caller-chosen ID for request-status."
+            )
         action_parser.add_argument(
             "--json",
             action="store_true",

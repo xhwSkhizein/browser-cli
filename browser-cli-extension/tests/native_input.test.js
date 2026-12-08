@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createInputHandlers} from '../src/background/input_actions.js';
+import {createLocatorHandlers} from '../src/background/locator_actions.js';
 import {forgetInputState, keyInput, mouseInput, typeInput, withInputFocus} from '../src/native_input.js';
 import {registerDebuggerListeners} from '../src/debugger.js';
 import {scrollPageJs} from '../src/page_runtime.js';
@@ -18,6 +19,36 @@ function setup(t) {
   t.after(()=>{forgetInputState(700);delete globalThis.chrome});
   return {calls,listeners,counts:()=>({tabGets,attaches})};
 }
+
+test('editor fill uses one native replacement and sends Enter only with the original focus', async t => {
+  const {calls} = setup(t);
+  let retainFocus = true;
+  let readonly = false;
+  chrome.debugger.sendCommand = async (_target, method, params) => {
+    calls.push({method, params});
+    if (method === 'Runtime.evaluate') {
+      return {result: {value: params.expression.includes('prepareFill') || params.expression.includes('native_edit')
+        ? (readonly ? {error:'readonly'} : {native_edit:true}) : retainFocus}};
+    }
+    return {};
+  };
+  const handler = createLocatorHandlers({async getManagedTab() {}});
+  const payload = {tab_id:700, locator:{role:'textbox', name:'Editor'}, text:'你好\n"world"', submit:true};
+  await handler.fill(payload);
+  assert.deepEqual(calls.filter(call => call.method === 'Input.insertText').map(call => call.params.text), [payload.text]);
+  assert.equal(calls.filter(call => call.params?.key === 'Enter' && call.params.type === 'keyDown').length, 1);
+  assert.equal(calls.at(-1).params.enabled, false);
+  calls.length = 0;
+  retainFocus = false;
+  await assert.rejects(handler.fill(payload), /lost focus/);
+  assert.equal(calls.filter(call => call.method === 'Input.insertText').length, 1);
+  assert.equal(calls.some(call => call.params?.key === 'Enter'), false);
+  assert.equal(calls.at(-1).params.enabled, false);
+  calls.length = 0;
+  readonly = true;
+  assert.deepEqual(await handler.fill(payload), {error:'readonly'});
+  assert.equal(calls.some(call => call.method.startsWith('Input.')), false);
+});
 test('background focus is temporary and cleanup preserves an input failure without replay',async t=>{
   const {calls}=setup(t);
   assert.deepEqual(await withInputFocus(700,()=>mouseInput(700,'mouse-click',{x:20,y:30})),{x:20,y:30,button:'left',count:1});

@@ -1,5 +1,6 @@
 import { ensureNetworkSession, releaseTabDebugger } from '../debugger.js';
 import { queryRuntimeTabs } from '../runtime_health.js';
+import { navigateManagedTab } from './navigation.js';
 
 const GROUP_TITLE = 'Browser CLI';
 const GROUP_COLOR = 'green';
@@ -123,7 +124,7 @@ export function createWorkspaceTabs({ state, waitForLoad, untrackTab, workspaceB
     }
   }
 
-  async function open(url, { observeNetwork = true, bootstrap = false } = {}) {
+  async function open(url, { observeNetwork = true, bootstrap = false, timeoutSeconds = 30 } = {}) {
     const windowId = await ensureWorkspaceWindow();
     let tab;
     if (state.bootstrapTabId !== null) {
@@ -137,6 +138,7 @@ export function createWorkspaceTabs({ state, waitForLoad, untrackTab, workspaceB
     tab ||= await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
     if (tab.id === undefined) throw new Error('Workspace tab creation failed');
     state.managedTabIds.add(tab.id);
+    let finalTab;
     try {
       await groupTab(tab);
       await workspaceBinding.save();
@@ -144,16 +146,17 @@ export function createWorkspaceTabs({ state, waitForLoad, untrackTab, workspaceB
       // One-shot reads close immediately and never expose network commands.
       if (observeNetwork) await ensureNetworkSession(tab.id);
       if (url && url !== 'about:blank') {
-        await chrome.tabs.update(tab.id, { url });
-        await waitForLoad(tab.id, 30);
+        finalTab = await navigateManagedTab(tab.id, () => chrome.tabs.update(tab.id, {url}), waitForLoad,
+          {target: url, timeout: timeoutSeconds});
       }
       if (bootstrap) state.bootstrapTabId = tab.id;
       await workspaceBinding.save();
-      return await chrome.tabs.get(tab.id);
+      return finalTab || await chrome.tabs.get(tab.id);
     } catch (error) {
       // Failed opens have no caller that could later close the debug session.
       try {
         await closeManagedTab(tab.id);
+        if (error?.browserDetails?.navigation) error.browserDetails.navigation.page_retained = false;
       } catch (_error) {
         // Retain ownership so workspace teardown can retry removing this tab.
         await releaseTabDebugger(tab.id).catch(() => {});

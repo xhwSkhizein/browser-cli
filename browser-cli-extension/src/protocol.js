@@ -74,7 +74,7 @@ export const REQUIRED_CAPABILITIES = [
   'verify-value',
 ];
 
-export const OPTIONAL_CAPABILITIES = ['screenshot-controls'];
+export const OPTIONAL_CAPABILITIES = ['screenshot-controls', 'manual-dialogs', 'network-correlation', 'navigation-diagnostics', 'network-template-source'];
 
 export const SUPPORTED_CAPABILITIES = [
   ...REQUIRED_CAPABILITIES,

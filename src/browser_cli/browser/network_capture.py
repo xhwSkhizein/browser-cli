@@ -9,11 +9,15 @@ import logging
 import mimetypes
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from browser_cli import error_codes
+from browser_cli.browser.session import await_observation
 from browser_cli.constants import get_app_paths
+from browser_cli.errors import ActionTimeoutError, InvalidInputError, OperationFailedError
 from browser_cli.network import NetworkRecordFilter, NetworkRecordStore
 
 logger = logging.getLogger(__name__)
@@ -28,6 +32,7 @@ MAX_CAPTURE_BODY_BYTES = 8 * 1024 * 1024
 class _PendingRequest:
     request: Any
     request_id: str
+    sequence: int
     url: str
     method: str
     resource_type: str
@@ -41,6 +46,17 @@ class _PendingRequest:
     mime_type: str = ""
     completed: bool = False
 
+    def match_fields(self) -> dict[str, Any]:
+        return {
+            "start_sequence": self.sequence,
+            "url": self.url,
+            "method": self.method,
+            "resource_type": self.resource_type,
+            "request_post_data": self.request_post_data,
+            "status": self.status,
+            "mime_type": self.mime_type,
+        }
+
 
 class PlaywrightNetworkObserver:
     def __init__(self, *, page_id: str, page: Any) -> None:
@@ -50,6 +66,7 @@ class PlaywrightNetworkObserver:
         self._pending_by_request_key: dict[int, _PendingRequest] = {}
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._sequence = 0
+        self._generation = uuid.uuid4().hex
         self._closed = False
         self._handlers = {
             "request": self._on_request,
@@ -60,11 +77,29 @@ class PlaywrightNetworkObserver:
         for event_name, handler in self._handlers.items():
             self._page.on(event_name, handler)
 
-    def start_capture(self) -> None:
+    def start_capture(self) -> str:
         self._store.start_capture()
+        return f"{self._generation}:{self._sequence}"
 
     def stop_capture(self) -> None:
         self._store.stop_capture()
+
+    def get_request(self, request_id: str) -> dict[str, Any]:
+        record = self._store.find_request(request_id)
+        if record is not None:
+            return record
+        pending = any(
+            item.request_id == request_id for item in self._pending_by_request_key.values()
+        )
+        message = (
+            "The request is still pending."
+            if pending
+            else "No retained request matches this ID on the active tab."
+        )
+        raise OperationFailedError(
+            message,
+            error_code="NETWORK_REQUEST_NOT_FINISHED" if pending else "NETWORK_REQUEST_NOT_FOUND",
+        )
 
     def get_records(
         self,
@@ -79,10 +114,46 @@ class PlaywrightNetworkObserver:
         *,
         record_filter: NetworkRecordFilter,
         timeout_seconds: float,
+        after: str | None = None,
     ) -> dict[str, Any]:
-        return await self._store.wait_for_record(
-            record_filter=record_filter, timeout_seconds=timeout_seconds
-        )
+        if after is not None:
+            generation, _, sequence = after.rpartition(":")
+            if (
+                generation != self._generation
+                or not sequence.isascii()
+                or not sequence.isdigit()
+                or len(sequence) > 16
+                or int(sequence) > self._sequence
+            ):
+                error = InvalidInputError(
+                    "Network cursor is stale or belongs to a different page. Run network-start.",
+                    error_code="INVALID_NETWORK_CURSOR",
+                )
+                error.payload["execution_state"] = "not_started"
+                raise error
+            record_filter = replace(record_filter, after_sequence=int(sequence))
+        try:
+            return await self._store.wait_for_record(
+                record_filter=record_filter, timeout_seconds=timeout_seconds
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            matching = [
+                pending
+                for pending in self._pending_by_request_key.values()
+                if record_filter.matches(pending.match_fields(), before_response=True)
+            ]
+            error = ActionTimeoutError(
+                "network_record", timeout_seconds, error_code=error_codes.OPERATION_FAILED
+            )
+            error.payload["network_wait"] = {
+                "matching_request_pending": bool(matching),
+                "matching_response_headers_received": any(
+                    pending.response is not None for pending in matching
+                ),
+                "records_may_have_been_evicted": record_filter.after_sequence is not None
+                and self._store.dropped_through > record_filter.after_sequence,
+            }
+            raise error from exc
 
     async def close(self) -> None:
         if self._closed:
@@ -120,6 +191,7 @@ class PlaywrightNetworkObserver:
 
     def _spawn(self, coroutine: Any) -> None:
         if self._closed:
+            coroutine.close()
             return
         task = asyncio.create_task(coroutine)
         self._pending_tasks.add(task)
@@ -142,7 +214,8 @@ class PlaywrightNetworkObserver:
         self._sequence += 1
         pending = _PendingRequest(
             request=request,
-            request_id=f"{self._page_id}-req-{self._sequence:04d}",
+            request_id=f"{self._page_id}-req-{self._generation}-{self._sequence:04d}",
+            sequence=self._sequence,
             url=str(request.url or ""),
             method=str(request.method or ""),
             resource_type=str(request.resource_type or ""),
@@ -160,7 +233,7 @@ class PlaywrightNetworkObserver:
             return
         pending.completed = True
         pending.request_headers = await _read_request_headers(request, pending.request_headers)
-        response = pending.response or await request.response()
+        response = pending.response or await await_observation(request.response())
         body = {
             "kind": "unavailable",
             "bytes": 0,
@@ -220,7 +293,7 @@ class PlaywrightNetworkObserver:
 
 async def _read_request_headers(request: Any, fallback: dict[str, str]) -> dict[str, str]:
     try:
-        headers = await request.all_headers()
+        headers = await await_observation(request.all_headers())
     except Exception:
         return fallback
     return dict(headers or fallback)
@@ -228,7 +301,7 @@ async def _read_request_headers(request: Any, fallback: dict[str, str]) -> dict[
 
 async def _read_response_headers(response: Any, fallback: dict[str, str]) -> dict[str, str]:
     try:
-        headers = await response.all_headers()
+        headers = await await_observation(response.all_headers())
     except Exception:
         return fallback
     return dict(headers or fallback)
@@ -252,7 +325,7 @@ async def _build_body_payload(
             "error": "Response body exceeded the capture limit.",
         }
     try:
-        body_bytes = await response.body()
+        body_bytes = await await_observation(response.body())
     except Exception as exc:
         return {
             "kind": "unavailable",
@@ -315,6 +388,7 @@ def _build_record(
     ok = bool(pending.ok) if pending.ok is not None else (200 <= status < 400)
     return {
         "request_id": pending.request_id,
+        "start_sequence": pending.sequence,
         "url": pending.url,
         "method": pending.method,
         "resource_type": pending.resource_type,

@@ -171,6 +171,21 @@ class TabRegistry:
     async def current_active_page_id(self, agent_id: str) -> str:
         return (await self.get_active_tab(agent_id)).page_id
 
+    async def find_active_request(self, agent_id: str, request_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            for record in self._tabs.values():
+                if record.owner_agent_id != agent_id:
+                    continue
+                for claim in (record.busy, record.closing):
+                    if claim is not None and claim.request_id == request_id:
+                        return {
+                            "request_id": request_id,
+                            "action": claim.command,
+                            "page_id": record.page_id,
+                            "started_at": claim.started_at,
+                        }
+        return None
+
     async def snapshot_state(self) -> tuple[list[TabRecord], dict[str, str]]:
         async with self._lock:
             records = [self._copy_record(record) for record in self._tabs.values()]
@@ -194,11 +209,21 @@ class TabRegistry:
     async def clear_snapshot_state(self) -> None:
         async with self._lock:
             for record in self._tabs.values():
-                record.last_snapshot_refs = set()
-                record.last_snapshot_id = None
-                record.last_snapshot_ref_count = 0
-                record.last_snapshot_url = ""
-                record.last_snapshot_at = None
+                self._clear_snapshot(record)
+
+    async def invalidate_snapshot(self, page_id: str) -> None:
+        async with self._lock:
+            record = self._tabs.get(page_id)
+            if record is not None:
+                self._clear_snapshot(record)
+
+    @staticmethod
+    def _clear_snapshot(record: TabRecord) -> None:
+        record.last_snapshot_refs.clear()
+        record.last_snapshot_id = None
+        record.last_snapshot_ref_count = 0
+        record.last_snapshot_url = ""
+        record.last_snapshot_at = None
 
     async def clear(self) -> None:
         async with self._lock:
@@ -228,7 +253,7 @@ class TabRegistry:
             if record is None or record.owner_agent_id != agent_id:
                 raise NoActiveTabError()
             blocker = record.closing or record.busy
-            if blocker and blocker.request_id != request_id:
+            if blocker:
                 raise BusyTabError(blocked_by=asdict(blocker))
             record.busy = BusyState(
                 request_id=request_id,
@@ -260,7 +285,7 @@ class TabRegistry:
             if record is None or record.owner_agent_id != agent_id:
                 raise TabNotFoundError()
             blocker = record.closing or record.busy
-            if blocker and blocker.request_id != request_id:
+            if blocker:
                 raise BusyTabError(blocked_by=asdict(blocker))
             record.busy = BusyState(
                 request_id=request_id,

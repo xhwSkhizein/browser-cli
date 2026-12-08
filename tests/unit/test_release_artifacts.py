@@ -61,6 +61,7 @@ def test_source_distribution_contains_new_extension_modules_and_acceptance_tests
         for relative in (
             "browser-cli-extension/src/offscreen_client.js",
             "browser-cli-extension/src/offscreen_image.js",
+            "browser-cli-extension/src/background/navigation.js",
             "tests/integration/test_capture_context_batch.py",
             "tests/unit/test_batch.py",
             "src/browser_cli/browser/raster.py",
@@ -74,8 +75,10 @@ def test_source_distribution_contains_new_extension_modules_and_acceptance_tests
             "scripts/benchmark_agent_workflows.py",
             "tests/agent_workflow_fixture.py",
             "tests/integration/test_agent_workflows.py",
+            "tests/integration/extension_cdp_fill.mjs",
             "tests/unit/test_snapshot_views.py",
             "src/browser_cli/refs/view.py",
+            "src/browser_cli/network_template.py",
             "docs/agent-workflows-zh.md",
         ):
             content = archive.extractfile(f"{prefix}/{relative}")
