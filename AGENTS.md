@@ -275,6 +275,7 @@ the implementation, and where should a change land first.
   start at `src/browser_cli/drivers/base.py`, then compare `playwright_driver.py`, `extension_driver.py`, and `daemon/browser_service.py`.
 - If the user reports broken refs, stale snapshots, or element targeting failures:
   start at `src/browser_cli/refs/registry.py`, `src/browser_cli/refs/generator.py`, `src/browser_cli/refs/resolver.py`, and the snapshot-related methods in `src/browser_cli/daemon/browser_service.py`.
+- In managed Chrome, a refused navigation can report its network error before Chrome commits its error document. `browser/service.py::_observe_navigation` waits briefly for that top-frame commit within the command's deadline before releasing the tab. Keep recovery on the same tab and never replay the navigation.
 - If the user reports busy-tab or tab-visibility conflicts:
   start at `src/browser_cli/tabs/registry.py` and the tab-related handlers in `src/browser_cli/daemon/app.py`.
 - A canceled caller leaves a long operation busy -> socket disconnect intentionally does not replay or cancel browser work -> inspect `tabs/registry.py::begin_close/check_claim`, `daemon/app.py::_handle_close_tab`, `daemon/server.py::_handle_client`, and `extension/session.py::send_request` -> use an explicit owned-page close, confirm destruction, then drain the waiting task and discard late responses/artifacts. Other agents' pages remain inaccessible.

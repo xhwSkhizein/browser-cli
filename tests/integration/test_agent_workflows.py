@@ -575,11 +575,12 @@ def test_navigation_preserves_the_owned_tab_and_diagnoses_a_refused_connection(r
             }
             assert details["page_retained"] is False
             existing = await agent_command(runtime, "navigate", url=refused_url, timeout=2)
+            assert existing["error_code"] == "NAVIGATION_FAILED"
             assert existing["meta"]["navigation"]["page_retained"] is True
-            tabs = (await agent_data(runtime, "tabs"))["tabs"]
-            assert [tab["page_id"] for tab in tabs] == [original["page_id"]]
             recovered = (await agent_data(runtime, "navigate", url=runtime.url + "/form"))["page"]
             assert recovered["page_id"] == original["page_id"]
+            tabs = (await agent_data(runtime, "tabs"))["tabs"]
+            assert [tab["page_id"] for tab in tabs] == [original["page_id"]]
         finally:
             await agent_data(runtime, "close")
 

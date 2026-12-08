@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import urllib.parse
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ from browser_cli.refs.models import (
 
 
 class BrowserService:
+    ERROR_PAGE_COMMIT_TIMEOUT_SECONDS = 1.0
     READ_NAVIGATION_TIMEOUT_SECONDS = 30.0
     READ_SETTLE_TIMEOUT_MS = 1_200
     READ_SCROLL_PAUSE_MS = 450
@@ -459,11 +461,40 @@ class BrowserService:
     ) -> dict[str, Any]:
         page = self._require_page(page_id)
         target = normalize_url(url)
-        try:
+        async with self._observe_navigation(page, target, timeout_seconds):
             await page.goto(target, wait_until=wait_until, timeout=timeout_seconds * 1000.0)
-        except Exception as exc:
-            raise self._navigation_error(exc, target, page.url, timeout_seconds) from exc
         return await self.get_page_summary(page_id)
+
+    @contextlib.asynccontextmanager
+    async def _observe_navigation(
+        self, page: Any, target: str, timeout_seconds: float
+    ) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        error_page_committed = asyncio.Event()
+
+        def on_frame_navigated(frame: Any) -> None:
+            if frame is page.main_frame and frame.url.startswith("chrome-error://"):
+                error_page_committed.set()
+
+        page.on("framenavigated", on_frame_navigated)
+        try:
+            yield
+        except Exception as exc:
+            error = self._navigation_error(exc, target, page.url, timeout_seconds)
+            navigation = error.payload["navigation"]
+            reason = navigation["reason"]
+            if reason.startswith("net::ERR_") and reason != "net::ERR_ABORTED":
+                # Chrome can report the network error before committing its error document.
+                # A subsequent goto can mistake that late commit for its own navigation.
+                remaining = min(self.ERROR_PAGE_COMMIT_TIMEOUT_SECONDS, deadline - loop.time())
+                if remaining > 0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(error_page_committed.wait(), remaining)
+                navigation["landed_url"] = page.url or None
+            raise error from exc
+        finally:
+            page.remove_listener("framenavigated", on_frame_navigated)
 
     @staticmethod
     def _navigation_error(
@@ -496,10 +527,8 @@ class BrowserService:
     ) -> dict[str, Any]:
         page = self._require_page(page_id)
         target = page.url
-        try:
+        async with self._observe_navigation(page, target, timeout_seconds):
             await page.reload(wait_until=wait_until, timeout=timeout_seconds * 1000.0)
-        except Exception as exc:
-            raise self._navigation_error(exc, target, page.url, timeout_seconds) from exc
         return await self.get_page_summary(page_id)
 
     async def go_back(self, page_id: str) -> dict[str, Any]:
