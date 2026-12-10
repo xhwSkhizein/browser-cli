@@ -41,6 +41,7 @@ from .transport import DAEMON_RUNTIME_VERSION
 logger = logging.getLogger(__name__)
 
 Handler = Callable[[DaemonRequest], Awaitable[dict[str, Any]]]
+TAB_OPEN_ACTIONS = ("open", "new-tab", "search")
 
 
 class BrowserDaemonApp:
@@ -193,7 +194,45 @@ class BrowserDaemonApp:
         else:
             mode = "shared"
         async with self._state.execution.scope(mode=mode):
-            return await self._execute(request)
+            commands = request.args.get("commands")
+            if (
+                mode == "batch"
+                and request.args.get("context") is None
+                and isinstance(commands, list)
+                and any(
+                    isinstance(command, dict) and command.get("action") in TAB_OPEN_ACTIONS
+                    for command in commands
+                )
+            ):
+                return await self._execute_batch_with_tab_cleanup(request)
+            response = await self._execute(request)
+            if response.ok and response.data and request.action in TAB_OPEN_ACTIONS:
+                self._add_tab_cleanup_hint(response, [response.data["page"]["page_id"]])
+            return response
+
+    async def _execute_batch_with_tab_cleanup(self, request: DaemonRequest) -> DaemonResponse:
+        # The batch gate excludes other opens. Compare ownership before and after
+        # the batch so compact results and later step failures keep the right IDs.
+        agent_id = request.agent_id or DEFAULT_PUBLIC_AGENT_ID
+        existing = {tab.page_id for tab in await self._state.tabs.list_tabs(agent_id)}
+        response = await self._execute(request)
+        if response.ok:
+            remaining = [
+                tab.page_id
+                for tab in await self._state.tabs.list_tabs(agent_id)
+                if tab.page_id not in existing and tab.closing is None
+            ]
+            self._add_tab_cleanup_hint(response, remaining)
+        return response
+
+    @staticmethod
+    def _add_tab_cleanup_hint(response: DaemonResponse, page_ids: list[str]) -> None:
+        if page_ids:
+            response.meta["tab_cleanup"] = {
+                "page_ids": page_ids,
+                "hint": "When finished, run browser-cli close-tab PAGE_ID --json for each listed "
+                "tab using the same X_AGENT_ID.",
+            }
 
     async def _execute(self, request: DaemonRequest) -> DaemonResponse:
         """Dispatch one request and attach its provenance to success or failure."""

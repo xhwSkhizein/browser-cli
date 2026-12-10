@@ -175,6 +175,21 @@ For one-off work, verify the requested conclusion or files. For a file, verify
 its contents and report its path, count, and any relevant caveats. Task assets
 and publishing are unnecessary.
 
+### Close task tabs
+
+Record the `data.page.page_id` from each `open`, `new-tab`, or `search`. Check
+`meta.tab_cleanup.page_ids` when using `--output` or a persistent `batch`, even
+if a later batch step fails. After saving or verifying the result, run
+`browser-cli close-tab PAGE_ID --json` for each task-created tab using the same
+`X_AGENT_ID`. On failure, close those tabs after any needed inspection. Keep
+pre-existing tabs and any tabs the user wants left open. If an open timed out
+or a close was unconfirmed, use `tabs --json` with the same identity to check
+which task-created tabs remain.
+
+`read` and batches with a disposable `context` clean up their own tabs.
+
+### Record reusable findings
+
 For reusable work, verify observations before capturing them in `task.meta.json`:
 
 - `environment`: site, login, profile and browser assumptions

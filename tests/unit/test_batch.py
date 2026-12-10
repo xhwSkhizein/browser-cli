@@ -103,10 +103,48 @@ def test_batch_orders_actions_and_preserves_errors_with_compact_results(mode, in
     assert response.data["failed_indices"] == [1]
     assert response.data["completed_count"] == 3
     assert [step["index"] for step in response.data["results"]] == indices
+    assert "tab_cleanup" not in response.meta
     if mode != "last":
         error = next(step for step in response.data["results"] if step["index"] == 1)
         assert error["error_code"] == "INVALID_INPUT"
         assert error["meta"]["agent_id"] == "a"
+
+
+@pytest.mark.parametrize("context", [None, {}])
+def test_batch_cleanup_hint_lists_only_new_persistent_tabs_after_partial_failure(context):
+    async def scenario():
+        app, service, _ = app_with_steps()
+        await app.state.tabs.add_tab(page_id="existing", owner_agent_id="a")
+        service.new_tab = AsyncMock(
+            side_effect=[
+                {"page_id": page_id, "url": "about:blank", "title": ""}
+                for page_id in ("page_0001", "page_0002")
+            ]
+        )
+        service.close_tab = AsyncMock(return_value={"page_id": "page_0002", "closed": True})
+        response = await app.execute(
+            request(
+                args={
+                    "context": context,
+                    "result_mode": "summary",
+                    "commands": [
+                        {"action": "new-tab"},
+                        {"action": "new-tab"},
+                        {"action": "close-tab", "args": {"page_id": "page_0002"}},
+                        {"action": "open"},
+                    ],
+                }
+            )
+        )
+        assert response.ok and response.data["failed_indices"] == [3]
+        assert [step["index"] for step in response.data["results"]] == [3]
+        if context is None:
+            assert response.meta["tab_cleanup"]["page_ids"] == ["page_0001"]
+        else:
+            assert "tab_cleanup" not in response.meta
+            assert response.data["context"]["closed"] is True
+
+    asyncio.run(scenario())
 
 
 def test_batch_stops_after_failure_by_default():
