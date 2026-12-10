@@ -152,6 +152,7 @@ def test_navigation_and_lifecycle_commands(monkeypatch, tmp_path: Path, capsys) 
 
         open_payload = _run_cli_json(["open", f"{base_url}/interactive"], capsys)
         first_page_id = open_payload["data"]["page"]["page_id"]
+        assert open_payload["meta"]["tab_cleanup"]["page_ids"] == [first_page_id]
         refs_summary = _snapshot_refs(capsys)
         nav_link_ref = _find_ref(refs_summary, role="link", name="Navigate To Nav Two")
 
@@ -176,8 +177,12 @@ def test_navigation_and_lifecycle_commands(monkeypatch, tmp_path: Path, capsys) 
         assert info_payload["data"]["page"]["viewport_width"] == 1200
         assert info_payload["data"]["page"]["viewport_height"] == 820
 
-        new_tab_payload = _run_cli_json(["new-tab", f"{base_url}/static"], capsys)
-        second_page_id = new_tab_payload["data"]["page"]["page_id"]
+        page_path = tmp_path / "new-tab.json"
+        new_tab_payload = _run_cli_json(
+            ["new-tab", f"{base_url}/static", "--output", str(page_path)], capsys
+        )
+        second_page_id = json.loads(page_path.read_text())["page"]["page_id"]
+        assert new_tab_payload["meta"]["tab_cleanup"]["page_ids"] == [second_page_id]
         assert second_page_id != first_page_id
 
         tabs_payload = _run_cli_json(["tabs"], capsys)
@@ -191,6 +196,7 @@ def test_navigation_and_lifecycle_commands(monkeypatch, tmp_path: Path, capsys) 
 
         search_payload = _run_cli_json(["search", "browser cli", "--engine", "bing"], capsys)
         search_page_id = search_payload["data"]["page"]["page_id"]
+        assert search_payload["meta"]["tab_cleanup"]["page_ids"] == [search_page_id]
         assert search_payload["data"]["page"]["url"].startswith(f"{base_url}/search")
 
         verify_url = _run_cli_json(["verify-url", "/search?engine=bing"], capsys)
@@ -204,6 +210,9 @@ def test_navigation_and_lifecycle_commands(monkeypatch, tmp_path: Path, capsys) 
 
         close_second = _run_cli_json(["close-tab", second_page_id], capsys)
         assert close_second["data"]["page_id"] == second_page_id
+        assert "tab_cleanup" not in close_second["meta"]
+        tabs_payload = _run_cli_json(["tabs"], capsys)
+        assert [tab["page_id"] for tab in tabs_payload["data"]["tabs"]] == [first_page_id]
 
         _stop_daemon(capsys)
 

@@ -47,6 +47,9 @@ Do not use this skill when:
    the exit code, outer `ok`, and the task's business result (such as `data.ok`
    and the verified item count). For a safe fixture, report what it proved and
    which checks still need the real site.
+6. Before handoff, follow Explore's tab cleanup steps for any tabs opened during
+   exploration or validation. Reuse the same `X_AGENT_ID` and keep any tabs the
+   user wants left open.
 
 ## Deliver a local task
 
